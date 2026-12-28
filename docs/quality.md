@@ -69,7 +69,7 @@ sha256sum -c SHA256SUMS
 Для скачанного файла подлинность сборки можно проверить через GitHub CLI:
 
 ```sh
-gh attestation verify ./ar4ycommander_0.3.4_amd64.deb \
+gh attestation verify ./ar4ycommander_0.3.5_amd64.deb \
   --repo ar4y-dru/Ar4yCommand
 ```
 

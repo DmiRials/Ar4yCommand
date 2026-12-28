@@ -1769,15 +1769,15 @@ def rename_undo_flow(binary, base):
     first.write_bytes(b"one")
     second.write_bytes(b"two")
     renamed = left / "renamed.txt"
-    confirmation = "Вернуть прежние имена?"
+    confirmation = "Отменить операцию?"
     single = "Переименовать"
     batch = "Групповое переименование"
     palette = "Палитра команд"
 
     def wait_undo(enabled):
         expected = "((true," if enabled else "((false,"
-        wait_for(lambda: window_action_call("Describe", "undo-rename").startswith(expected),
-                 f"undo-rename enabled = {enabled}")
+        wait_for(lambda: window_action_call("Describe", "undo").startswith(expected),
+                 f"undo enabled = {enabled}")
 
     app = start(binary, base, left, right)
     try:
@@ -1806,7 +1806,7 @@ def rename_undo_flow(binary, base):
         wait_for(lambda: address_value() == str(left), "undo in address")
         assert visible_window(confirmation) is None
 
-        activate_action("undo-rename")
+        activate_action("undo")
         focus(confirmation)
         button(confirmation, "Отмена")
         wait_for(lambda: visible_window(confirmation) is None, "declined undo")
@@ -1817,7 +1817,7 @@ def rename_undo_flow(binary, base):
         click(MAIN, cell(renamed.name))
         key("Control_L", "z")
         focus(confirmation)
-        button(confirmation, "Вернуть имена")
+        button(confirmation, "Отменить")
         cell(first.name)
         assert first.read_bytes() == b"one" and not renamed.exists()
         wait_undo(False)
@@ -1843,10 +1843,10 @@ def rename_undo_flow(binary, base):
         key("Control_L", "k")
         focus(palette)
         x("type", "--", "undo")
-        find(palette, "Отменить последнее переименование", Atspi.Role.LABEL)
+        find(palette, "Отменить операцию", Atspi.Role.LABEL)
         key("Return")
         focus(confirmation)
-        button(confirmation, "Вернуть имена")
+        button(confirmation, "Отменить")
         cell(first.name)
         cell(second.name)
         assert first.read_bytes() == b"one" and second.read_bytes() == b"two"

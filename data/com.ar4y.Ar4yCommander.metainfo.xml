@@ -17,6 +17,12 @@
   <launchable type="desktop-id">com.ar4y.Ar4yCommander.desktop</launchable>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.3.5" date="2026-12-28">
+      <description>
+        <p>Fix the release GUI check for rename undo so the complete DEB validation flow can run to completion.</p>
+        <p xml:lang="ru">Исправлена релизная GUI-проверка отмены переименования, чтобы полный сценарий валидации DEB проходил до конца.</p>
+      </description>
+    </release>
     <release version="0.3.4" date="2026-12-28">
       <description>
         <p>Manage WDX plugins from multiple HTTPS catalogs with updates, rollback, dependencies and signature checks. Preserve ACL, extended attributes, hard links, comments and color labels during file operations, install external language packs, and choose KeePass database paths reliably.</p>
