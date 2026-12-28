@@ -54,6 +54,26 @@ fn row() -> gtk::Box {
     gtk::Box::new(gtk::Orientation::Horizontal, 4)
 }
 
+fn language_labels(languages: &[crate::i18n::LanguageInfo]) -> Vec<String> {
+    languages
+        .iter()
+        .map(|language| language.name.clone())
+        .collect()
+}
+
+fn language_index(languages: &[crate::i18n::LanguageInfo], code: &str) -> Option<u32> {
+    languages
+        .iter()
+        .position(|language| language.code == code)
+        .map(|index| index as u32)
+}
+
+fn language_code(languages: &[crate::i18n::LanguageInfo], selected: u32) -> Option<&str> {
+    languages
+        .get(selected as usize)
+        .map(|language| language.code.as_str())
+}
+
 fn button(label: &str, tip: &str) -> gtk::Button {
     let text = gtk::Label::builder()
         .label(label)
@@ -440,6 +460,31 @@ fn confirm_reset(state: &Rc<Commander>) {
     dialog.present();
 }
 
+async fn choose_language_pack(window: &gtk::ApplicationWindow) -> Option<PathBuf> {
+    let dialog = gtk::FileChooserDialog::new(
+        Some(crate::tr!("Выберите языковой пакет")),
+        Some(window),
+        gtk::FileChooserAction::Open,
+        &[
+            (crate::tr!("Отмена"), gtk::ResponseType::Cancel),
+            (crate::tr!("Выбрать"), gtk::ResponseType::Accept),
+        ],
+    );
+    dialog.set_modal(true);
+    let filter = gtk::FileFilter::new();
+    filter.set_name(Some(crate::tr!("Языковые пакеты JSON (*.json)")));
+    filter.add_pattern("*.json");
+    filter.add_pattern("*.JSON");
+    dialog.add_filter(&filter);
+    let result = dialog.run_future().await;
+    let path = (result == gtk::ResponseType::Accept)
+        .then(|| dialog.file())
+        .flatten()
+        .and_then(|file| file.path());
+    dialog.close();
+    path
+}
+
 fn option_section(
     state: &Commander,
     heading: &'static str,
@@ -498,21 +543,71 @@ fn dialog(state: &Rc<Commander>, page: u32) {
     notebook.set_vexpand(true);
     notebook.set_show_tabs(false);
     let history_limit = gtk::SpinButton::with_range(1.0, 100.0, 1.0);
-    let language_names: Vec<_> = crate::i18n::Language::ALL
-        .iter()
-        .map(|language| language.native_name())
-        .collect();
-    let language = gtk::DropDown::from_strings(&language_names);
-    let active_language = crate::i18n::language();
-    language.set_selected(
-        crate::i18n::Language::ALL
+    let language_choices = Rc::new(RefCell::new(crate::i18n::available_languages()));
+    let language_names = language_labels(&language_choices.borrow());
+    let language_model = gtk::StringList::new(
+        &language_names
             .iter()
-            .position(|candidate| *candidate == active_language)
-            .unwrap_or(0) as u32,
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
     );
+    let language = gtk::DropDown::builder().model(&language_model).build();
+    let active_language = crate::i18n::current_language_code();
+    language
+        .set_selected(language_index(&language_choices.borrow(), &active_language).unwrap_or(0));
     language.update_property(&[gtk::accessible::Property::Label(crate::tr!(
         "Язык интерфейса"
     ))]);
+    let install_language = gtk::Button::builder()
+        .label(crate::tr!("Установить языковой пакет…"))
+        .tooltip_text(crate::tr!(
+            "Пакет должен содержать полный набор строк текущей версии приложения."
+        ))
+        .build();
+    let language_feedback = gtk::Label::builder()
+        .wrap(true)
+        .xalign(0.0)
+        .css_classes(["dim-label"])
+        .build();
+    {
+        let window = window.clone();
+        let picker = language.clone();
+        let model = language_model.clone();
+        let choices = language_choices.clone();
+        let feedback = language_feedback.clone();
+        install_language.connect_clicked(move |_| {
+            let window = window.clone();
+            let picker = picker.clone();
+            let model = model.clone();
+            let choices = choices.clone();
+            let feedback = feedback.clone();
+            glib::spawn_future_local(async move {
+                let Some(path) = choose_language_pack(&window).await else {
+                    return;
+                };
+                match crate::i18n::install_language_pack(&path) {
+                    Ok(installed) => {
+                        let updated = crate::i18n::available_languages();
+                        let labels = language_labels(&updated);
+                        let additions = labels.iter().map(String::as_str).collect::<Vec<_>>();
+                        model.splice(0, model.n_items(), &additions);
+                        *choices.borrow_mut() = updated;
+                        picker.set_selected(
+                            language_index(&choices.borrow(), &installed.code).unwrap_or(0),
+                        );
+                        feedback.set_text(&crate::trf!(
+                            "Языковой пакет «{}» установлен.",
+                            installed.name
+                        ));
+                    }
+                    Err(error) => feedback.set_text(&crate::trf!(
+                        "Не удалось установить языковой пакет: {}",
+                        error
+                    )),
+                }
+            });
+        });
+    }
     let appearance_names: Vec<_> = theme::APPEARANCES
         .into_iter()
         .map(|name| crate::tr!(name))
@@ -658,6 +753,10 @@ fn dialog(state: &Rc<Commander>, page: u32) {
             language_row.append(&label);
             language_row.append(&language);
             content.append(&language_row);
+            let language_install_row = row();
+            language_install_row.append(&install_language);
+            content.append(&language_install_row);
+            content.append(&language_feedback);
             let history_row = row();
             let label = gtk::Label::new(Some(crate::tr!("Записей в истории каталогов")));
             label.set_xalign(0.0);
@@ -723,15 +822,12 @@ fn dialog(state: &Rc<Commander>, page: u32) {
                     .preferences
                     .settings
                     .set_rail_width(rail_width.value_as_int());
-                let selected_language = crate::i18n::Language::ALL
-                    .get(language.selected() as usize)
-                    .copied()
-                    .unwrap_or_default();
-                let language_changed = crate::i18n::language() != selected_language;
-                state
-                    .preferences
-                    .settings
-                    .set_language(selected_language.code());
+                let selected_language =
+                    language_code(&language_choices.borrow(), language.selected())
+                        .unwrap_or("ru")
+                        .to_owned();
+                let language_changed = crate::i18n::current_language_code() != selected_language;
+                state.preferences.settings.set_language(&selected_language);
                 apply(&state);
                 if let Some(window) = state.window.upgrade() {
                     if language_changed {
@@ -1176,4 +1272,41 @@ fn run_command(state: &Rc<Commander>, entry: &gtk::Entry) {
         }
         state.schedule_next_copy();
     });
+}
+
+#[cfg(test)]
+mod language_selection_tests {
+    use super::*;
+    use crate::i18n::LanguageInfo;
+
+    fn language(code: &str, name: &str, builtin: bool) -> LanguageInfo {
+        LanguageInfo {
+            code: code.into(),
+            name: name.into(),
+            builtin,
+        }
+    }
+
+    #[test]
+    fn language_choices_select_and_save_external_packages_by_code() {
+        let languages = vec![
+            language("ru", "Русский", true),
+            language("en", "English", true),
+            language("pl", "Polski", false),
+        ];
+
+        assert_eq!(language_index(&languages, "pl"), Some(2));
+        assert_eq!(language_code(&languages, 2), Some("pl"));
+        assert_eq!(
+            language_labels(&languages),
+            vec!["Русский", "English", "Polski"]
+        );
+    }
+
+    #[test]
+    fn unavailable_saved_language_has_no_dropdown_selection() {
+        let languages = vec![language("ru", "Русский", true)];
+        assert_eq!(language_index(&languages, "pl"), None);
+        assert_eq!(language_code(&languages, 1), None);
+    }
 }

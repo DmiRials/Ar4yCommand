@@ -11,7 +11,9 @@ use gtk::glib::{Checksum, ChecksumType};
 
 use crate::files;
 
+mod operation_undo;
 mod rename_undo;
+pub(crate) use operation_undo::{HistoryEntry, OperationHistory, UndoAction};
 pub(crate) use rename_undo::{RenameReport, RenameUndo};
 
 pub type Selected = (PathBuf, files::FileIdentity);

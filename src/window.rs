@@ -1,11 +1,11 @@
 use std::{
     cell::{Cell, RefCell},
-    collections::{HashMap, VecDeque},
+    collections::VecDeque,
     fs, io,
     path::{Path, PathBuf},
     rc::Rc,
     sync::{
-        Arc, Condvar, Mutex,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
@@ -15,7 +15,7 @@ use gtk::{gdk, gio, glib, pango, prelude::*};
 
 use crate::{
     files,
-    locations::{self, Kind, Location, Place, RemoteUri},
+    locations::{self, Kind, Location, RemoteUri},
     panel::Panel,
     workspace::Folder,
 };
@@ -32,6 +32,7 @@ mod disk_usage;
 mod file_menu;
 mod file_shelf;
 mod gallery;
+mod jobs;
 pub(crate) mod labels;
 mod live_panels;
 mod network_copy;
@@ -46,6 +47,7 @@ mod recovery;
 mod remote_actions;
 mod rename_undo;
 mod search_dialog;
+mod shell;
 mod shortcuts;
 mod system_actions;
 mod terminal;
@@ -55,347 +57,11 @@ use network_copy::accepts_network_copy;
 
 const NAV_HINT: &str = "Tab — сменить панель    ·    Ctrl+L — ввести путь";
 
-#[derive(Clone)]
-enum Job {
-    Copy {
-        target: PathBuf,
-        directory: files::DirectoryIdentity,
-        intent: files::CopyIntent,
-    },
-    NetworkCopy {
-        target: Location,
-        directory: Option<files::DirectoryIdentity>,
-        snapshots: Arc<HashMap<RemoteUri, locations::RemoteIdentity>>,
-        resume: Option<Arc<Mutex<Option<network_download::Partial>>>>,
-    },
-    ArchiveCopy {
-        target: PathBuf,
-        directory: files::DirectoryIdentity,
-    },
-    Move {
-        target: PathBuf,
-        directory: files::DirectoryIdentity,
-    },
-    Trash,
-    Remote(remote_actions::Operation),
-    NewFolder {
-        parent: PathBuf,
-        name: String,
-    },
-}
-
-impl Job {
-    fn copy_destination(&self) -> Option<String> {
-        match self {
-            Self::Copy { target, .. } | Self::ArchiveCopy { target, .. } => {
-                Some(path_label(target))
-            }
-            Self::NetworkCopy { target, .. } => Some(target.label()),
-            _ => None,
-        }
-    }
-
-    fn run(
-        &self,
-        source: &Location,
-        identity: Option<files::FileIdentity>,
-        progress: &JobProgress,
-    ) -> Result<bool, JobError> {
-        if let Self::NetworkCopy {
-            target,
-            directory,
-            snapshots,
-            resume,
-        } = self
-        {
-            let partial = resume.as_ref().and_then(|slot| slot.lock().unwrap().take());
-            let snapshot = match source {
-                Location::Remote(uri) => snapshots.get(uri),
-                _ => None,
-            };
-            return network_copy::copy(
-                source, identity, snapshot, target, *directory, partial, progress,
-            )
-            .map_err(JobError::Other);
-        }
-        if let Self::ArchiveCopy { target, directory } = self {
-            return archive_panel::copy(source, target, *directory, progress)
-                .map_err(|error| JobError::Other(error.to_string()));
-        }
-        if let Self::Remote(action) = self {
-            return action
-                .run(source, &progress.cancellable)
-                .map_err(JobError::Other);
-        }
-        let path = source.local_path().ok_or_else(|| {
-            JobError::Other(crate::tr!("Операция доступна только для локальных файлов.").into())
-        })?;
-        if let Some(identity) = identity {
-            identity
-                .verify(path)
-                .map_err(|error| JobError::Other(error.to_string()))?;
-        }
-        let mut update = |name: &std::ffi::OsStr, copied, total| {
-            progress.update_local(name, copied, total);
-        };
-        let record_stage =
-            |path: &Path| progress.record_stage(recovery::Stage::Local(path.to_owned()));
-        let mut control = files::TransferControl {
-            verify: progress.verify_copy,
-            progress: &mut Some(&mut update),
-            cancelled: &|| progress.interrupted(),
-            record_stage: Some(&record_stage),
-        };
-        match self {
-            Self::Copy {
-                target,
-                directory,
-                intent,
-            } => files::copy_with_conflicts(
-                (path, identity.expect("copy requires a selected file")),
-                (target, *directory),
-                *intent,
-                &mut control,
-                &mut |conflict| progress.resolve_conflict(conflict),
-            )
-            .map_err(|error| JobError::Other(error.to_string())),
-            Self::Move { target, directory } => {
-                let identity = identity.expect("move requires a selected file");
-                files::move_selected(path, identity, target, *directory, &mut control)
-                    .map(|()| true)
-                    .map_err(JobError::Move)
-            }
-            Self::Trash => files::trash(path)
-                .map(|()| true)
-                .map_err(|error| JobError::Other(error.to_string())),
-            Self::NewFolder { parent, name } => files::make_dir(parent, name)
-                .map(|()| true)
-                .map_err(|error| JobError::Other(error.to_string())),
-            Self::NetworkCopy { .. } | Self::ArchiveCopy { .. } | Self::Remote(_) => unreachable!(),
-        }
-    }
-}
-
-enum JobError {
-    Move(std::io::Error),
-    Other(String),
-}
-
-impl JobError {
-    fn report_on_cancel(&self) -> bool {
-        // After publication a cancelled cross-volume move leaves both copies.
-        matches!(self, Self::Move(error) if error.kind() != std::io::ErrorKind::Interrupted)
-    }
-
-    fn message(self) -> String {
-        match self {
-            Self::Move(error) => error.to_string(),
-            Self::Other(message) => message,
-        }
-    }
-}
-
-struct Report {
-    done: usize,
-    failures: Vec<Failure>,
-    skipped: usize,
-    cancelled: bool,
-    journal_error: Option<String>,
-}
-
-struct Failure {
-    item: JobItem,
-    message: String,
-    partial: Option<network_download::Partial>,
-}
-
-type JobItem = (Location, Option<files::FileIdentity>);
-
-struct FileProgress {
-    name: String,
-    copied: u64,
-    total: u64,
-}
-
-#[derive(Clone)]
-struct QueuedCopy {
-    job: Job,
-    items: Vec<JobItem>,
-    label: String,
-}
-
-struct JobHistory {
-    description: String,
-    retries: Vec<(String, RefCell<Option<QueuedCopy>>)>,
-}
-
-#[derive(Default)]
-struct JobProgress {
-    rate_limit: Arc<AtomicUsize>,
-    transferred: std::sync::atomic::AtomicU64,
-    pace: Mutex<Option<std::time::Instant>>,
-    verify_copy: bool,
-    cancelled: AtomicBool,
-    pause: Mutex<bool>,
-    pause_changed: Condvar,
-    cancellable: gio::Cancellable,
-    finished: AtomicUsize,
-    staged_files: AtomicUsize,
-    partial_download: Mutex<Option<network_download::Partial>>,
-    recovery: Option<recovery::Live>,
-    defer_recovery_finish: bool,
-    remote_cleanup_failed: AtomicBool,
-    file: Mutex<Option<FileProgress>>,
-    conflict: Mutex<
-        Option<(
-            files::CopyConflict,
-            std::sync::mpsc::SyncSender<files::CopyChoice>,
-        )>,
-    >,
-    policy: Arc<Mutex<Option<files::CopyChoice>>>,
-}
-
-impl JobProgress {
-    fn record_stage(&self, stage: recovery::Stage) -> io::Result<()> {
-        if let Some(recovery) = &self.recovery {
-            recovery.stage(stage).map_err(|error| {
-                io::Error::other(crate::trf!(
-                    "Не удалось записать временный объект в журнал: {error}",
-                    error = error
-                ))
-            })?;
-        }
-        Ok(())
-    }
-
-    fn set_paused(&self, paused: bool) {
-        *self.pause.lock().unwrap() = paused;
-        self.pause_changed.notify_all();
-    }
-
-    fn cancel(&self) {
-        self.cancelled.store(true, Ordering::Relaxed);
-        self.set_paused(false);
-        self.cancellable.cancel();
-    }
-
-    // Only call this at a checkpoint on a worker thread, never from GTK.
-    fn interrupted(&self) -> bool {
-        let paused = self.pause.lock().unwrap();
-        let _paused = self
-            .pause_changed
-            .wait_while(paused, |paused| {
-                *paused && !self.cancelled.load(Ordering::Relaxed)
-            })
-            .unwrap();
-        self.cancelled.load(Ordering::Relaxed)
-    }
-
-    fn resolve_conflict(&self, conflict: files::CopyConflict) -> files::CopyChoice {
-        use files::CopyChoice;
-        if conflict.remember {
-            if let Some(choice) = *self.policy.lock().unwrap() {
-                if !matches!(choice, CopyChoice::Replace) || conflict.can_replace {
-                    return choice;
-                }
-            }
-        }
-        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
-        self.conflict.lock().unwrap().replace((conflict, sender));
-        let choice = loop {
-            if self.cancelled.load(Ordering::Relaxed) {
-                break CopyChoice::Cancel;
-            }
-            match receiver.recv_timeout(Duration::from_millis(100)) {
-                Ok(choice) => break choice,
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break CopyChoice::Cancel,
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-            }
-        };
-        if matches!(choice, CopyChoice::Cancel) {
-            self.cancel();
-        }
-        choice
-    }
-}
-
-fn run_all(job: Job, items: Vec<JobItem>, progress: &JobProgress) -> Report {
-    let total = items.len();
-    let mut result = Report {
-        done: 0,
-        failures: Vec::new(),
-        skipped: 0,
-        cancelled: false,
-        journal_error: None,
-    };
-    for (index, (path, identity)) in items.into_iter().enumerate() {
-        if progress.interrupted() {
-            result.skipped += total - index;
-            result.cancelled = true;
-            break;
-        }
-        if let Some(journal) = &progress.recovery {
-            if let Err(error) = journal.before_item(path.label()) {
-                result.skipped += total - index;
-                result.journal_error = Some(error.to_string());
-                break;
-            }
-        }
-        *progress.file.lock().unwrap() = None;
-        progress.staged_files.store(0, Ordering::Relaxed);
-        progress
-            .remote_cleanup_failed
-            .store(false, Ordering::Relaxed);
-        let outcome = job.run(&path, identity, progress);
-        let partial = progress.partial_download.lock().unwrap().take();
-        let cancelled = progress.cancelled.load(Ordering::Relaxed);
-        let partial = if cancelled { None } else { partial };
-        let cleanup_failed = progress.remote_cleanup_failed.load(Ordering::Relaxed);
-        if let Some(journal) = &progress.recovery {
-            journal.after_item(matches!(outcome, Ok(true)), cleanup_failed);
-        }
-        match outcome {
-            Ok(true) => result.done += 1,
-            Ok(false) => result.skipped += 1,
-            Err(error) => {
-                let report_error = !cancelled || error.report_on_cancel() || cleanup_failed;
-                if report_error {
-                    let mut message = format!("{}: {}", path.label(), error.message());
-                    if cleanup_failed {
-                        message.push_str(crate::tr!(
-                            "\nМог остаться временный каталог. Проверьте журнал операций."
-                        ));
-                    }
-                    result.failures.push(Failure {
-                        item: (path, identity),
-                        message,
-                        partial,
-                    });
-                }
-                if cancelled {
-                    result.skipped += total - index - usize::from(report_error);
-                    result.cancelled = true;
-                    break;
-                }
-            }
-        }
-        progress.finished.store(index + 1, Ordering::Relaxed);
-    }
-    if let Some(journal) = progress
-        .recovery
-        .as_ref()
-        .filter(|_| !progress.defer_recovery_finish)
-    {
-        if let Err(error) = journal.finish() {
-            let message = result.journal_error.get_or_insert_with(String::new);
-            if !message.is_empty() {
-                message.push('\n');
-            }
-            message.push_str(&error.to_string());
-        }
-    }
-    result
-}
+use jobs::{
+    Failure, FileProgress, Job, JobHistory, JobItem, JobProgress, QueuedCopy, Report, run_all,
+};
+pub use shell::build;
+use shell::style_menu;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Action {
@@ -455,291 +121,10 @@ struct Commander {
     clipboard_transfer: RefCell<Option<context_menu::Transfer>>,
     shelf: file_shelf::Shelf,
     terminal: terminal::Panel,
-    last_rename: RefCell<Option<Arc<crate::file_commands::RenameUndo>>>,
+    operation_history: RefCell<crate::file_commands::OperationHistory>,
     directory_watches: [RefCell<Option<live_panels::Watch>>; 2],
     reveal: [RefCell<Option<PathBuf>>; 2],
     home: PathBuf,
-}
-
-pub async fn build(app: &gtk::Application) {
-    let loaded = gio::spawn_blocking(|| {
-        let (store, mut queue) = copy_queue::Store::open()?;
-        let restore_warning = store.restore_active(&mut queue).err().map(|error| {
-            crate::trf!(
-                "Не удалось восстановить очередь: {error}. Очередь остаётся на паузе.",
-                error = error
-            )
-        });
-        let (notes, warning) =
-            recovery::read_notes(&store.recovery(), store.active_id().as_deref());
-        let warning = restore_warning.or(warning);
-        Ok::<_, io::Error>((store, queue, notes, warning))
-    })
-    .await
-    .unwrap_or_else(|_| {
-        Err(io::Error::other(crate::tr!(
-            "Сбой фонового чтения очереди."
-        )))
-    });
-    let (queue_store, queue, recovery_notes, queue_warning) = match loaded {
-        Ok((store, queue, notes, warning)) => {
-            (Some(copy_queue::Disk::new(store)), queue, notes, warning)
-        }
-        Err(error) => (
-            None,
-            VecDeque::new(),
-            Vec::new(),
-            Some(crate::trf!(
-                "Не удалось открыть очередь и журнал восстановления: {error}. Задания доступны только в этом окне.",
-                error = error
-            )),
-        ),
-    };
-    let window = gtk::ApplicationWindow::builder()
-        .application(app)
-        .title("ar4yCommander")
-        .default_width(1120)
-        .default_height(680)
-        .build();
-    window.set_size_request(680, 340);
-    let header = gtk::HeaderBar::new();
-    let brand = gtk::Label::new(Some("ar4yCommander"));
-    brand.add_css_class("title");
-    header.set_title_widget(Some(&brand));
-    let refresh = gtk::Button::from_icon_name("view-refresh-symbolic");
-    refresh.set_tooltip_text(Some(crate::tr!("Обновить обе панели (Ctrl+R)")));
-    refresh.update_property(&[gtk::accessible::Property::Label(crate::tr!(
-        "Обновить обе панели"
-    ))]);
-    let hidden = gtk::ToggleButton::with_label(crate::tr!("Скрытые файлы"));
-    hidden.set_tooltip_text(Some(crate::tr!(
-        "Показать или скрыть файлы с точкой в начале имени (Ctrl+H)"
-    )));
-    header.pack_start(&refresh);
-    header.pack_end(&hidden);
-    window.set_titlebar(Some(&header));
-
-    let panes = [
-        Panel::new(crate::tr!("Левая панель")),
-        Panel::new(crate::tr!("Правая панель")),
-    ];
-    let home = glib::home_dir();
-    let destinations = Place::ALL.map(|place| place.location(&home));
-    let rail = rail::Rail::new(window.upcast_ref());
-    let right = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    right.append(&rail.root);
-    panes[1].root.set_hexpand(true);
-    right.append(&panes[1].root);
-    let split = gtk::Paned::builder()
-        .orientation(gtk::Orientation::Horizontal)
-        .wide_handle(true)
-        .vexpand(true)
-        .start_child(&panes[0].root)
-        .end_child(&right)
-        .resize_start_child(true)
-        .resize_end_child(true)
-        .build();
-    let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    // Give the two file views equal space, independently of their labels and the rail.
-    let rail_ref = rail.root.downgrade();
-    split.add_tick_callback(move |split, _| {
-        let Some(rail) = rail_ref.upgrade() else {
-            return glib::ControlFlow::Break;
-        };
-        if split.width() <= 0 || (rail.is_visible() && rail.width() <= 0) {
-            return glib::ControlFlow::Continue;
-        }
-        if !split.is_position_set() {
-            let rail_width = if rail.is_visible() { rail.width() } else { 0 };
-            split.set_position((split.width() - rail_width) / 2);
-        }
-        glib::ControlFlow::Break
-    });
-    content.append(&split);
-
-    let strip = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    strip.set_homogeneous(true);
-    strip.add_css_class("action-strip");
-    let actions = [
-        action_button("F3", crate::tr!("Просмотр")),
-        action_button("F4", crate::tr!("Правка")),
-        action_button("F5", crate::tr!("Копировать")),
-        action_button("F6", crate::tr!("Переместить")),
-        action_button("F7", crate::tr!("Новая папка")),
-        action_button("F8", crate::tr!("В корзину")),
-    ];
-    for button in &actions {
-        strip.append(button);
-    }
-    content.append(&strip);
-    let status = gtk::Label::new(Some(crate::tr!(NAV_HINT)));
-    status.set_xalign(0.0);
-    status.set_ellipsize(pango::EllipsizeMode::End);
-    status.add_css_class("app-status");
-    status.set_hexpand(true);
-    let progress = gtk::ProgressBar::new();
-    progress.set_show_text(true);
-    progress.set_hexpand(true);
-    progress.set_visible(false);
-    let cancel = gtk::Button::with_label(crate::tr!("Отменить"));
-    cancel.set_visible(false);
-    let current_copy = gtk::Label::new(None);
-    current_copy.set_xalign(0.0);
-    current_copy.set_ellipsize(pango::EllipsizeMode::Middle);
-    current_copy.set_visible(false);
-    let queue_button = gtk::MenuButton::builder().visible(false).build();
-    let pause = gtk::Button::with_label(crate::tr!("Пауза"));
-    pause.set_visible(false);
-    let queue_rows = gtk::Box::new(gtk::Orientation::Vertical, 6);
-    queue_rows.set_margin_top(8);
-    queue_rows.set_margin_bottom(8);
-    queue_rows.set_margin_start(10);
-    queue_rows.set_margin_end(10);
-    let queue_scroll = gtk::ScrolledWindow::builder()
-        .min_content_width(300)
-        .max_content_height(240)
-        .propagate_natural_height(true)
-        .child(&queue_rows)
-        .build();
-    let queue_popover = gtk::Popover::builder().child(&queue_scroll).build();
-    queue_button.set_popover(Some(&queue_popover));
-    let transfer_bar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    transfer_bar.append(&progress);
-    let (transfer_menu, rate_limit, power_after) = operations::transfer_options();
-    transfer_bar.append(&transfer_menu);
-    transfer_bar.append(&queue_button);
-    transfer_bar.append(&pause);
-    transfer_bar.append(&cancel);
-    let operation = gtk::Box::new(gtk::Orientation::Vertical, 4);
-    let file_progress = gtk::ProgressBar::builder()
-        .show_text(true)
-        .visible(false)
-        .build();
-    operation.set_margin_start(10);
-    operation.set_margin_end(10);
-    operation.append(&current_copy);
-    operation.append(&file_progress);
-    operation.append(&transfer_bar);
-    content.append(&operation);
-    let terminal = terminal::Panel::new();
-    content.append(&terminal.root);
-    let footer = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    footer.append(&status);
-    content.append(&footer);
-    let preferences = preferences::Preferences::new(&content, &split, &strip, &panes);
-    let workspaces = workspaces::Controls::new(&preferences.settings);
-    let bindings = RefCell::new(shortcuts::load(&preferences.settings));
-    preferences.restore_layout(&window, &panes);
-    window.set_child(Some(&content));
-
-    let restored = queue.len();
-    let queue_paused = restored != 0
-        || queue_store
-            .as_ref()
-            .is_some_and(copy_queue::Disk::has_active);
-    let state = Rc::new(Commander {
-        window: window.downgrade(),
-        panes,
-        actions,
-        bindings,
-        rail,
-        destinations,
-        status,
-        progress,
-        current_copy,
-        file_progress,
-        transfer_menu,
-        rate_limit,
-        power_after,
-        queue_button,
-        queue_rows,
-        pause,
-        cancel,
-        active: Cell::new(0),
-        hidden,
-        refresh,
-        busy: Cell::new(false),
-        copying: Cell::new(false),
-        paused: Cell::new(queue_paused),
-        active_copy: RefCell::new(None),
-        copy_queue: RefCell::new(queue),
-        queue_store,
-        queue_transactions: Default::default(),
-        confirmed_close: Cell::new(false),
-        copy_policy: Default::default(),
-        job_history: RefCell::new(VecDeque::new()),
-        recovery_notes: RefCell::new(recovery_notes),
-        recovery_warning: RefCell::new(queue_warning.clone()),
-        preferences,
-        network_credentials: Rc::new(network_credentials::Manager::default()),
-        workspaces,
-        system_actions: Default::default(),
-        clipboard_transfer: RefCell::new(None),
-        shelf: Default::default(),
-        terminal,
-        last_rename: Default::default(),
-        directory_watches: Default::default(),
-        reveal: Default::default(),
-        home,
-    });
-    workspaces::connect(&state, &window);
-    let file_menu = file_menu::build(&state, &window);
-    style_menu(&file_menu);
-    header.pack_start(&file_menu);
-    header.pack_start(&preferences::appearance_button(&state, &window));
-    let preferences_menu = preferences::menu(&state, &window);
-    style_menu(&preferences_menu);
-    header.pack_start(&preferences_menu);
-    header.pack_end(&system_actions::menu(&state, &window));
-    state.connect(&window);
-    state.update_queue();
-    if let Some(warning) = queue_warning {
-        state.set_status(&warning);
-    } else if state.has_recovery() {
-        state.set_status(crate::tr!("В журнале операций есть записи для проверки."));
-    } else if restored != 0 {
-        state.set_status(&crate::trf!(
-            "Сохранённые задания: {restored}. Нажмите «Продолжить», чтобы запустить очередь.",
-            restored = restored
-        ));
-    }
-    shortcuts::refresh(&state);
-    preferences::connect(&state);
-    let initial = std::env::current_dir().unwrap_or_else(|_| state.home.clone());
-    let [left, right] = state
-        .preferences
-        .start_directories([initial, state.home.clone()]);
-    state.load(0, Location::Local(left));
-    state.load(1, Location::Local(right));
-    window.present();
-    state.focus_pane(0);
-    system_actions::check_updates(&state);
-}
-
-fn style_menu(button: &gtk::MenuButton) {
-    if let Some(popover) = button.popover() {
-        popover.set_has_arrow(false);
-        popover.add_css_class("window-menu");
-    }
-}
-
-fn action_button(key: &str, caption: &str) -> gtk::Button {
-    let keycap = gtk::Label::new(Some(key));
-    keycap.add_css_class("action-key");
-    keycap.set_ellipsize(pango::EllipsizeMode::End);
-    keycap.set_max_width_chars(12);
-    let contents = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    contents.set_halign(gtk::Align::Center);
-    contents.append(&keycap);
-    let label = gtk::Label::new(Some(caption));
-    label.set_ellipsize(pango::EllipsizeMode::End);
-    contents.append(&label);
-    let button = gtk::Button::builder().child(&contents).build();
-    button.set_tooltip_text(Some(&format!("{caption} ({key})")));
-    button.update_property(&[gtk::accessible::Property::Label(&format!(
-        "{caption} ({key})"
-    ))]);
-    button
 }
 
 fn path_label(path: &Path) -> String {
@@ -1009,8 +394,10 @@ impl Commander {
             return glib::Propagation::Stop;
         }
         if let Some(command) = file_menu::shortcut(key, relevant) {
-            if command == file_menu::Command::UndoRename && !self.panes[i].file_list_has_focus() {
-                // Leave Ctrl+Z to the address and filter fields when typing.
+            if matches!(command, file_menu::Command::Undo | file_menu::Command::Redo)
+                && !self.panes[i].file_list_has_focus()
+            {
+                // Leave editor undo and redo shortcuts to address and filter fields when typing.
                 return glib::Propagation::Proceed;
             }
             file_menu::activate(self, command);

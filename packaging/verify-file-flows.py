@@ -2193,6 +2193,7 @@ def vault_flow(binary, base):
     left, right = backup_fixture(base)
     old, fresh = base / "old", base / "fresh"
     vault, archive = left / "nas.kdbx", left / "nas.ar4ybackup"
+    initial_vault = left / "initial.kdbx"
     vault_master = "a separate fixture vault master"
     backup_profile(old, "[Network favorite 0]\nname=Test NAS\nroot=smb://nas.invalid/share/\n")
     app = start(binary, old, left, right, chooser_cwd=True)
@@ -2204,14 +2205,27 @@ def vault_flow(binary, base):
         focus("Выберите базу KeePass")
         key("Control_L", "l")
         key("Control_L", "a")
-        x("type", "--", vault)
+        x("type", "--", initial_vault)
         key("Return")
         focus("Создать базу KeePass")
+        button("Создать базу KeePass", "Выбрать базу…")
+        focus("Выберите базу KeePass")
+        key("Control_L", "l")
+        key("Control_L", "a")
+        x("type", "--", vault)
+        key("Return")
+        wait_for(lambda: visible_window("Выберите базу KeePass") is None,
+                 "database chooser closed")
+        find("Создать базу KeePass", f"База: {vault}", Atspi.Role.LABEL)
+        click("Создать базу KeePass",
+              find("Создать базу KeePass", "Мастер-пароль KeePass"))
         x("type", "--", vault_master)
         key("Tab")
         x("type", "--", vault_master)
         key("Return")
         find(title, "База создана. Нажмите «Применить KeePass».", Atspi.Role.LABEL, timeout=30)
+        assert vault.exists() and not initial_vault.exists(), (
+            vault.exists(), initial_vault.exists(), sorted(path.name for path in left.iterdir()))
         button(title, "Применить KeePass")
         find(title, "KeePass подключён. Мастер-пароль сохранён только в памяти.", Atspi.Role.LABEL)
         button(title, "Закрыть")

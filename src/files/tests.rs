@@ -1,5 +1,13 @@
 use super::*;
-use std::os::unix::ffi::OsStringExt;
+use rustix::fs::Mode;
+use std::{
+    ffi::OsString,
+    fs::{File, FileTimes},
+    os::unix::{
+        ffi::OsStringExt,
+        fs::{PermissionsExt, symlink},
+    },
+};
 
 fn copy_into(source: &Path, target: &Path) -> io::Result<()> {
     copy_without_replacing(source, target, &mut None, &|| false)
@@ -85,6 +93,44 @@ fn copy_conflict_skip_keep_both_and_replace() -> io::Result<()> {
     assert_eq!(fs::read(target.join("report (копия 2).txt"))?, b"new");
     assert!(copy(CopyChoice::Replace)?);
     assert_eq!(fs::read(&existing)?, b"new");
+    Ok(())
+}
+
+#[test]
+fn keep_both_conflict_preserves_spaces_and_non_utf8_name_bytes() -> io::Result<()> {
+    let root = tempfile::tempdir()?;
+    let name = OsString::from_vec(b"report space-\xff.txt".to_vec());
+    let source = root.path().join(&name);
+    let target = root.path().join("target");
+    fs::create_dir(&target)?;
+    let existing = target.join(&name);
+    fs::write(&source, b"new")?;
+    fs::write(&existing, b"old")?;
+
+    let copied = copy_with_conflicts(
+        (&source, FileIdentity::from_path(&source)?),
+        (&target, DirectoryIdentity::from_path(&target)?),
+        CopyIntent::Ordinary,
+        &mut TransferControl {
+            verify: true,
+            progress: &mut None,
+            cancelled: &|| false,
+            record_stage: None,
+        },
+        &mut |conflict| {
+            assert_eq!(conflict.destination, existing);
+            assert!(conflict.can_replace);
+            CopyChoice::KeepBoth
+        },
+    )?;
+
+    let renamed = target.join(OsString::from_vec(
+        b"report space-\xff (\xd0\xba\xd0\xbe\xd0\xbf\xd0\xb8\xd1\x8f 1).txt".to_vec(),
+    ));
+    assert!(copied);
+    assert_eq!(fs::read(&existing)?, b"old");
+    assert_eq!(fs::read(&renamed)?, b"new");
+    assert_eq!(fs::read_dir(&target)?.count(), 2);
     Ok(())
 }
 
@@ -326,7 +372,7 @@ fn unsupported_label_errors_are_actionable() {
 }
 
 #[test]
-fn copying_a_tree_carries_only_its_commander_comments() -> io::Result<()> {
+fn copying_a_tree_carries_commander_comments_and_user_xattrs() -> io::Result<()> {
     let root = tempfile::tempdir()?;
     let source = root.path().join("source");
     let destination = root.path().join("destination");
@@ -355,10 +401,9 @@ fn copying_a_tree_carries_only_its_commander_comments() -> io::Result<()> {
         );
     }
     assert_eq!(fs::read(copied.join("file"))?, b"contents");
-    assert_eq!(
-        rx::fgetxattr(File::open(copied.join("file"))?, other, &mut [0; 16][..]),
-        Err(rustix::io::Errno::NODATA)
-    );
+    let mut actual = [0; 16];
+    let len = rx::fgetxattr(File::open(copied.join("file"))?, other, &mut actual[..])?;
+    assert_eq!(&actual[..len], b"other");
     Ok(())
 }
 
@@ -777,6 +822,192 @@ fn move_copy_preserves_acl_xattrs_permissions_and_links() -> io::Result<()> {
     let len = rx::fgetxattr(&copied, "system.posix_acl_access", &mut actual[..])?;
     assert_eq!(&actual[..len], acl);
     assert_eq!(fs::read(dest.join("alias"))?, b"content");
+    Ok(())
+}
+
+#[test]
+fn copy_preserves_acl_xattrs_permissions_times_and_hard_links() -> io::Result<()> {
+    let root = tempfile::tempdir()?;
+    let source = root.path().join("source");
+    let target = root.path().join("target");
+    fs::create_dir(&source)?;
+    fs::create_dir(&target)?;
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o750))?;
+    let path = source.join("file");
+    fs::write(&path, b"content")?;
+    fs::hard_link(&path, source.join("alias"))?;
+    symlink("file", source.join("link"))?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o640))?;
+    let file = File::open(&path)?;
+    let mtime = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_500_000_000);
+    file.set_times(FileTimes::new().set_modified(mtime))?;
+    rx::fsetxattr(&file, "user.fixture", b"attribute", rx::XattrFlags::empty())?;
+    // Linux POSIX access ACL with an explicit entry for a different user.
+    let mut acl = 2u32.to_le_bytes().to_vec();
+    let different_user = if file.metadata()?.uid() == 65534 {
+        65533
+    } else {
+        65534
+    };
+    for (tag, permissions, id) in [
+        (1u16, 6u16, u32::MAX),
+        (2, 4, different_user),
+        (4, 4, u32::MAX),
+        (16, 4, u32::MAX),
+        (32, 0, u32::MAX),
+    ] {
+        acl.extend(tag.to_le_bytes());
+        acl.extend(permissions.to_le_bytes());
+        acl.extend(id.to_le_bytes());
+    }
+    rx::fsetxattr(
+        &file,
+        "system.posix_acl_access",
+        &acl,
+        rx::XattrFlags::empty(),
+    )?;
+    assert!(copy_staged(
+        (&source, FileIdentity::from_path(&source)?),
+        (&target, DirectoryIdentity::from_path(&target)?),
+        CopyIntent::Ordinary,
+        false,
+        &mut TransferControl {
+            verify: false,
+            progress: &mut None,
+            cancelled: &|| false,
+            record_stage: None,
+        },
+        &mut |_| CopyChoice::Skip,
+    )?);
+    let dest = target.join("source");
+    let copied = File::open(dest.join("file"))?;
+    let meta = copied.metadata()?;
+    assert_eq!(meta.ino(), fs::metadata(dest.join("alias"))?.ino());
+    assert_eq!(meta.nlink(), 2);
+    assert_eq!(meta.mode() & 0o7777, 0o640);
+    assert_eq!(meta.modified()?, mtime);
+    assert_eq!(fs::metadata(&dest)?.mode() & 0o7777, 0o750);
+    assert_eq!(fs::read_link(dest.join("link"))?, Path::new("file"));
+    let mut actual = [0; 128];
+    let len = rx::fgetxattr(&copied, "user.fixture", &mut actual[..])?;
+    assert_eq!(&actual[..len], b"attribute");
+    let len = rx::fgetxattr(&copied, "system.posix_acl_access", &mut actual[..])?;
+    assert_eq!(&actual[..len], acl);
+    assert_eq!(fs::read(dest.join("alias"))?, b"content");
+    Ok(())
+}
+
+#[test]
+fn copy_drops_privilege_bits_while_cross_device_move_refuses_them() -> io::Result<()> {
+    let root = tempfile::tempdir()?;
+    let source = root.path().join("privileged");
+    let copied_target = root.path().join("copied");
+    let moved_target = root.path().join("moved");
+    fs::write(&source, b"program")?;
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o4755))?;
+    fs::create_dir(&copied_target)?;
+    fs::create_dir(&moved_target)?;
+    assert!(copy_staged(
+        (&source, FileIdentity::from_path(&source)?),
+        (
+            &copied_target,
+            DirectoryIdentity::from_path(&copied_target)?,
+        ),
+        CopyIntent::Ordinary,
+        false,
+        &mut TransferControl {
+            verify: false,
+            progress: &mut None,
+            cancelled: &|| false,
+            record_stage: None,
+        },
+        &mut |_| CopyChoice::Skip,
+    )?);
+    assert_eq!(
+        fs::metadata(copied_target.join("privileged"))?.mode() & 0o7777,
+        0o755
+    );
+    assert!(
+        copy_staged(
+            (&source, FileIdentity::from_path(&source)?),
+            (&moved_target, DirectoryIdentity::from_path(&moved_target)?,),
+            CopyIntent::Ordinary,
+            true,
+            &mut TransferControl {
+                verify: false,
+                progress: &mut None,
+                cancelled: &|| false,
+                record_stage: None,
+            },
+            &mut |_| CopyChoice::Skip,
+        )
+        .is_err()
+    );
+    assert!(fs::symlink_metadata(&source)?.is_file());
+    assert!(!moved_target.join("privileged").exists());
+    Ok(())
+}
+
+#[test]
+fn moving_special_names_preserves_xattrs_comments_labels_and_links() -> io::Result<()> {
+    let root = tempfile::tempdir()?;
+    let source_name = OsString::from_vec(b"source space-\xff".to_vec());
+    let target_name = OsString::from_vec(b"target space-\xff".to_vec());
+    let source = root.path().join(&source_name);
+    let target = root.path().join(&target_name);
+    fs::create_dir(&source)?;
+    fs::create_dir(&target)?;
+
+    let file_name = OsString::from_vec(b"file space-\xff.txt".to_vec());
+    let alias_name = OsString::from_vec(b"alias space-\xff.txt".to_vec());
+    let path = source.join(&file_name);
+    fs::write(&path, b"content")?;
+    fs::hard_link(&path, source.join(&alias_name))?;
+    let file = File::open(&path)?;
+    rx::fsetxattr(&file, "user.fixture", b"attribute", rx::XattrFlags::empty())?;
+    write_comment(&path, FileIdentity::from_path(&path)?, "Комментарий файла")?;
+    write_label(&path, FileIdentity::from_path(&path)?, "#42D9D0")?;
+    write_comment(
+        &source,
+        FileIdentity::from_path(&source)?,
+        "Комментарий папки",
+    )?;
+
+    assert!(copy_staged(
+        (&source, FileIdentity::from_path(&source)?),
+        (&target, DirectoryIdentity::from_path(&target)?),
+        CopyIntent::Ordinary,
+        true,
+        &mut TransferControl {
+            verify: true,
+            progress: &mut None,
+            cancelled: &|| false,
+            record_stage: None,
+        },
+        &mut |_| CopyChoice::Skip,
+    )?);
+
+    let destination = target.join(&source_name);
+    let moved = destination.join(&file_name);
+    let alias = destination.join(&alias_name);
+    let moved_file = File::open(&moved)?;
+    let mut actual = [0; 64];
+    let len = rx::fgetxattr(&moved_file, "user.fixture", &mut actual[..])?;
+    assert_eq!(&actual[..len], b"attribute");
+    assert_eq!(fs::metadata(&moved)?.ino(), fs::metadata(&alias)?.ino());
+    assert_eq!(
+        read_comment(&moved, FileIdentity::from_path(&moved)?)?,
+        "Комментарий файла"
+    );
+    assert_eq!(
+        read_label(&moved, FileIdentity::from_path(&moved)?)?.as_deref(),
+        Some("#42D9D0")
+    );
+    assert_eq!(
+        read_comment(&destination, FileIdentity::from_path(&destination)?)?,
+        "Комментарий папки"
+    );
+    assert_eq!(fs::read(&alias)?, b"content");
     Ok(())
 }
 

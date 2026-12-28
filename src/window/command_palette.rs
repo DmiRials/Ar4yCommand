@@ -48,6 +48,14 @@ impl Command {
         self
     }
 
+    const fn with_ctrl_shift(mut self, key: gdk::Key) -> Self {
+        self.fixed_key = Some((
+            key,
+            gdk::ModifierType::CONTROL_MASK.union(gdk::ModifierType::SHIFT_MASK),
+        ));
+        self
+    }
+
     fn primary_index(action: Action) -> usize {
         shortcuts::COMMANDS
             .iter()
@@ -126,11 +134,18 @@ const COMMANDS: &[Command] = &[
     .with_ctrl(gdk::Key::m),
     Command::new(
         super::rename_undo::ACTION,
-        "Отменить последнее переименование",
-        "отмена прежние имена undo rename",
+        "Отменить операцию",
+        "отмена прежние имена undo rename copy move folder",
         Target::Menu,
     )
     .with_ctrl(gdk::Key::z),
+    Command::new(
+        super::rename_undo::REDO_ACTION,
+        "Повторить операцию",
+        "повтор redo rename copy move folder",
+        Target::Menu,
+    )
+    .with_ctrl_shift(gdk::Key::z),
     Command::new(
         "operation-history",
         "Журнал операций",

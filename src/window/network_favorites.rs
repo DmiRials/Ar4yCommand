@@ -47,6 +47,41 @@ fn validate_unique(
     Ok(())
 }
 
+fn favorite_editor_values(item: &NetworkFavorite) -> (&str, &str, bool) {
+    (&item.name, item.root.as_str(), item.pinned)
+}
+
+fn edited_favorite(
+    existing: &NetworkFavorite,
+    name: String,
+    root: RemoteUri,
+    pinned: bool,
+) -> NetworkFavorite {
+    let same_root = existing.root == root;
+    let last = if same_root {
+        existing.last.clone()
+    } else {
+        root.clone()
+    };
+    let (resources, dismissed_resources) = if same_root {
+        (
+            existing.resources.clone(),
+            existing.dismissed_resources.clone(),
+        )
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    NetworkFavorite {
+        name,
+        root,
+        last,
+        pinned,
+        suppressed: !pinned,
+        resources,
+        dismissed_resources,
+    }
+}
+
 fn refresh_list(saved: &gtk::ComboBoxText, settings: &Settings, selected: Option<usize>) {
     saved.remove_all();
     for item in settings.network_favorites() {
@@ -74,9 +109,10 @@ fn load_selected(
     else {
         return;
     };
-    name.set_text(&item.name);
-    address.set_text(item.last.as_str());
-    pinned.set_active(item.pinned);
+    let (favorite_name, favorite_address, favorite_pinned) = favorite_editor_values(item);
+    name.set_text(favorite_name);
+    address.set_text(favorite_address);
+    pinned.set_active(favorite_pinned);
 }
 
 pub(super) fn remember(settings: &Settings, current: &RemoteUri) -> bool {
@@ -173,7 +209,7 @@ pub(super) fn open(state: &Rc<Commander>) {
                     return;
                 };
                 match credentials.create(&window, &path).await {
-                    Ok(Some(access)) => {
+                    Ok(Some((path, access))) => {
                         keepass.set_active(true);
                         keepass_path.set_text(&path.to_string_lossy());
                         keepass_keyfile.set_text(
@@ -290,29 +326,12 @@ pub(super) fn open(state: &Rc<Commander>) {
                             let is_pinned = pinned.is_active();
                             match editing {
                                 Some(index) => {
-                                    let same_root = favorites[index].root == root;
-                                    let last = if same_root {
-                                        favorites[index].last.clone()
-                                    } else {
-                                        root.clone()
-                                    };
-                                    let (resources, dismissed_resources) = if same_root {
-                                        (
-                                            favorites[index].resources.clone(),
-                                            favorites[index].dismissed_resources.clone(),
-                                        )
-                                    } else {
-                                        (Vec::new(), Vec::new())
-                                    };
-                                    favorites[index] = NetworkFavorite {
-                                        name: entered_name,
+                                    favorites[index] = edited_favorite(
+                                        &favorites[index],
+                                        entered_name,
                                         root,
-                                        last,
-                                        pinned: is_pinned,
-                                        suppressed: !is_pinned,
-                                        resources,
-                                        dismissed_resources,
-                                    };
+                                        is_pinned,
+                                    );
                                     index
                                 }
                                 None => {
@@ -689,5 +708,51 @@ mod tests {
         assert!(validate_unique(&favorites, None, &name, &root).is_err());
         assert!(validate_unique(&favorites, Some(0), &name, &root).is_ok());
         assert!(parse_favorite("SFTP", "sftp://user:secret@host/path").is_err());
+    }
+
+    #[test]
+    fn editing_a_favorite_uses_its_root_and_preserves_discovery_state() {
+        let root = RemoteUri::parse("smb://nas.local/").unwrap();
+        let last = RemoteUri::parse("smb://nas.local/Downloads").unwrap();
+        let item = NetworkFavorite {
+            name: "Synology NAS".into(),
+            root: root.clone(),
+            last,
+            pinned: true,
+            suppressed: false,
+            resources: vec![NetworkResource {
+                name: "Downloads".into(),
+                uri: RemoteUri::parse("smb://nas.local/Downloads").unwrap(),
+            }],
+            dismissed_resources: vec![RemoteUri::parse("smb://nas.local/Archive").unwrap()],
+        };
+
+        assert_eq!(
+            favorite_editor_values(&item),
+            ("Synology NAS", root.as_str(), true)
+        );
+        let edited = edited_favorite(&item, "Work NAS".into(), root, false);
+        assert_eq!(edited.name, "Work NAS");
+        assert!(!edited.pinned);
+        assert_eq!(edited.resources.len(), 1);
+        assert_eq!(edited.resources[0].name, "Downloads");
+        assert_eq!(edited.dismissed_resources, item.dismissed_resources);
+    }
+
+    #[test]
+    fn changing_the_root_clears_folder_state_from_the_previous_server() {
+        let original = favorite("Old NAS", "smb://old.local/", true);
+        let new_root = RemoteUri::parse("smb://new.local/").unwrap();
+        let mut original = original;
+        original
+            .dismissed_resources
+            .push(RemoteUri::parse("smb://old.local/Archive").unwrap());
+
+        let edited = edited_favorite(&original, "New NAS".into(), new_root.clone(), true);
+
+        assert_eq!(edited.root, new_root);
+        assert_eq!(edited.last, new_root);
+        assert!(edited.resources.is_empty());
+        assert!(edited.dismissed_resources.is_empty());
     }
 }

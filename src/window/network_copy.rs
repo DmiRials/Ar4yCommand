@@ -1,4 +1,4 @@
-use std::{ffi::OsString, io::Read, os::fd::AsRawFd, path::Component};
+use std::{collections::HashMap, ffi::OsString, io::Read, os::fd::AsRawFd, path::Component};
 
 use rustix::fs::{Mode, OFlags};
 

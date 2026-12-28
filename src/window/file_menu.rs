@@ -15,7 +15,8 @@ pub(super) enum Command {
     Rename,
     RenameOne,
     BatchRename,
-    UndoRename,
+    Undo,
+    Redo,
     SystemContext,
     Context,
     ContextOne,
@@ -63,10 +64,16 @@ const GROUPS: &[&[MenuItem]] = &[
             Some("<Control>m"),
         ),
         (
-            UndoRename,
+            Undo,
             super::rename_undo::ACTION,
-            "Отменить последнее переименование…",
+            "Отменить",
             Some("<Control>z"),
+        ),
+        (
+            Redo,
+            super::rename_undo::REDO_ACTION,
+            "Повторить",
+            Some("<Control><Shift>z"),
         ),
     ],
     &[
@@ -174,7 +181,7 @@ pub(super) fn build(state: &Rc<Commander>, window: &gtk::ApplicationWindow) -> g
         let section = gio::Menu::new();
         for &(command, id, label, accelerator) in *group {
             let action = gio::SimpleAction::new(id, None);
-            if command == UndoRename {
+            if matches!(command, Undo | Redo) {
                 action.set_enabled(false);
             }
             let weak = Rc::downgrade(state);
@@ -200,6 +207,7 @@ pub(super) fn build(state: &Rc<Commander>, window: &gtk::ApplicationWindow) -> g
 
 pub(super) fn shortcut(key: gdk::Key, modifiers: gdk::ModifierType) -> Option<Command> {
     use gdk::{Key as K, ModifierType as M};
+    let key = key.to_lower();
     match (key, modifiers) {
         (K::F5, M::ALT_MASK) => Some(Pack),
         (K::F9, M::ALT_MASK) => Some(Extract),
@@ -208,7 +216,9 @@ pub(super) fn shortcut(key: gdk::Key, modifiers: gdk::ModifierType) -> Option<Co
         (K::F6, M::SHIFT_MASK) => Some(Rename),
         (K::F2, mask) if mask.is_empty() => Some(RenameOne),
         (K::m | K::M, M::CONTROL_MASK) => Some(BatchRename),
-        (K::z | K::Z, M::CONTROL_MASK) => Some(UndoRename),
+        (K::z, mask) if mask == M::CONTROL_MASK => Some(Undo),
+        (K::z, mask) if mask == M::CONTROL_MASK | M::SHIFT_MASK => Some(Redo),
+        (K::y, mask) if mask == M::CONTROL_MASK => Some(Redo),
         (K::F10, M::SHIFT_MASK) => Some(Context),
         (K::Menu, mask) if mask.is_empty() => Some(Context),
         (K::c | K::C, M::ALT_MASK) => Some(Diff),
@@ -217,8 +227,8 @@ pub(super) fn shortcut(key: gdk::Key, modifiers: gdk::ModifierType) -> Option<Co
 }
 
 pub(super) fn activate(state: &Rc<Commander>, command: Command) {
-    if command == UndoRename {
-        super::rename_undo::confirm(state);
+    if matches!(command, Undo | Redo) {
+        super::rename_undo::confirm(state, command == Redo);
         return;
     }
     if matches!(command, Context | ContextOne) {
@@ -322,7 +332,7 @@ pub(super) fn activate(state: &Rc<Commander>, command: Command) {
             });
             dialog.present();
         }
-        Context | ContextOne | UndoRename => unreachable!(),
+        Context | ContextOne | Undo | Redo => unreachable!(),
         Rename | RenameOne => input_prompt(
             state,
             crate::tr!("Переименовать"),
@@ -652,4 +662,27 @@ pub(super) fn show_report(state: &Commander, title: &str, text: &str) {
     dialog.add_button(crate::tr!("Закрыть"), gtk::ResponseType::Close);
     dialog.connect_response(|dialog, _| dialog.close());
     dialog.present();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn undo_and_redo_have_distinct_keyboard_shortcuts() {
+        use gdk::{Key as K, ModifierType as M};
+
+        assert!(matches!(
+            shortcut(K::z, M::CONTROL_MASK),
+            Some(Command::Undo)
+        ));
+        assert!(matches!(
+            shortcut(K::Z, M::CONTROL_MASK | M::SHIFT_MASK),
+            Some(Command::Redo)
+        ));
+        assert!(matches!(
+            shortcut(K::y, M::CONTROL_MASK),
+            Some(Command::Redo)
+        ));
+    }
 }

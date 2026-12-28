@@ -271,7 +271,7 @@ mod tests {
     use std::{
         fs,
         os::unix::{
-            ffi::OsStrExt,
+            ffi::{OsStrExt, OsStringExt},
             fs::{MetadataExt, symlink},
         },
     };
@@ -308,6 +308,63 @@ mod tests {
         assert_eq!(fs::read_link(&before)?, Path::new("missing"));
         assert_eq!(fs::symlink_metadata(&before)?.ino(), inode);
         assert!(fs::symlink_metadata(&after).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn undo_restores_spaces_and_non_utf8_name_bytes() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let before = root
+            .path()
+            .join(std::ffi::OsString::from_vec(b"old name-\xff".to_vec()));
+        let after = before.with_file_name("new name.txt");
+        fs::write(&before, b"contents")?;
+        let inode = fs::symlink_metadata(&before)?.ino();
+
+        let mut undo = rename(&selected(&before)?, "new name.txt")?.undo;
+
+        assert_eq!(fs::read(&after)?, b"contents");
+        assert_eq!(undo.revert()?, 1);
+        assert_eq!(fs::symlink_metadata(&before)?.ino(), inode);
+        assert_eq!(fs::read(before)?, b"contents");
+        assert!(!after.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn an_occupied_special_old_name_blocks_the_whole_undo_batch() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let first = root
+            .path()
+            .join(std::ffi::OsString::from_vec(b"first name-\xff".to_vec()));
+        let second = root
+            .path()
+            .join(std::ffi::OsString::from_vec(b"second name-\xfe".to_vec()));
+        let new_first = root.path().join("moved first name.txt");
+        let new_second = root.path().join("moved second name.txt");
+        fs::write(&first, b"one")?;
+        fs::write(&second, b"two")?;
+        let first = selected(&first)?;
+        let second = selected(&second)?;
+        let mut undo = apply([(&first, new_first.clone()), (&second, new_second.clone())])?.undo;
+
+        fs::write(&first.0, b"occupied")?;
+        assert_eq!(
+            undo.revert().unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(undo.len(), 2);
+        assert_eq!(fs::read(&first.0)?, b"occupied");
+        assert_eq!(fs::read(&new_first)?, b"one");
+        assert_eq!(fs::read(&new_second)?, b"two");
+        assert!(!second.0.exists());
+
+        fs::remove_file(&first.0)?;
+        assert_eq!(undo.revert()?, 2);
+        assert_eq!(fs::read(&first.0)?, b"one");
+        assert_eq!(fs::read(&second.0)?, b"two");
+        assert!(!new_first.exists());
+        assert!(!new_second.exists());
         Ok(())
     }
 

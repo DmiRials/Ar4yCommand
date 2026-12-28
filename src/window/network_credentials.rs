@@ -22,6 +22,51 @@ pub(super) struct Manager {
     session: RefCell<Option<Session>>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PromptDecision {
+    UseSaved,
+    Ask,
+    Abort,
+}
+
+fn decide_prompt(first_ask: &Cell<bool>, asking: &Cell<bool>, has_saved: bool) -> PromptDecision {
+    if first_ask.replace(false) && has_saved {
+        PromptDecision::UseSaved
+    } else if asking.replace(true) {
+        PromptDecision::Abort
+    } else {
+        PromptDecision::Ask
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MountOutcome {
+    Mounted,
+    AlreadyMounted,
+    Failed(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MountCompletion {
+    Connected,
+    StoreCredential,
+    Failed(String),
+}
+
+fn complete_mount(
+    outcome: MountOutcome,
+    save_requested: bool,
+    has_credential: bool,
+) -> MountCompletion {
+    match outcome {
+        MountOutcome::Mounted if save_requested && has_credential => {
+            MountCompletion::StoreCredential
+        }
+        MountOutcome::Mounted | MountOutcome::AlreadyMounted => MountCompletion::Connected,
+        MountOutcome::Failed(error) => MountCompletion::Failed(error),
+    }
+}
+
 struct Session {
     token: Rc<()>,
     unlocked: std::time::Instant,
@@ -111,16 +156,16 @@ impl Manager {
                             path
                         }
                     };
-                    let access = if provider == 2 || (provider == 0 && path.try_exists()?) {
+                    let (path, access) = if provider == 2 || (provider == 0 && path.try_exists()?) {
                         let Some(access) = self.ensure_access(window, &path, None).await? else {
                             return Ok(());
                         };
-                        access
+                        (path, access)
                     } else {
-                        let Some(access) = self.create(window, &path).await? else {
+                        let Some(created) = self.create(window, &path).await? else {
                             return Ok(());
                         };
-                        access
+                        created
                     };
                     settings.set_keepass_database(Some(&path));
                     settings.set_keepass_keyfile(access.keyfile());
@@ -193,22 +238,27 @@ impl Manager {
         self: &Rc<Self>,
         window: &gtk::ApplicationWindow,
         path: &Path,
-    ) -> io::Result<Option<DatabaseAccess>> {
+    ) -> io::Result<Option<(PathBuf, DatabaseAccess)>> {
         if crate::settings::valid_keepass_path(path.to_str().unwrap_or_default()).is_none() {
             return Err(io::Error::other(crate::tr!(
                 "Выберите локальный файл с расширением .kdbx."
             )));
         }
-        let Some(access) = ask_keepass_access(window, path, true, None).await? else {
+        let Some((path, access)) = ask_keepass_access(window, path, true, None).await? else {
             return Ok(None);
         };
+        if crate::settings::valid_keepass_path(path.to_str().unwrap_or_default()).is_none() {
+            return Err(io::Error::other(crate::tr!(
+                "Выберите локальный файл с расширением .kdbx."
+            )));
+        }
         let key = access.clone();
-        let target = path.to_owned();
+        let target = path.clone();
         gio::spawn_blocking(move || network_keepass::create_database(&target, &key))
             .await
             .map_err(|_| io::Error::other(crate::tr!("Не удалось создать базу.")))??;
-        self.remember(path, &access);
-        Ok(Some(access))
+        self.remember(&path, &access);
+        Ok(Some((path, access)))
     }
 
     pub(super) async fn unlock(
@@ -252,18 +302,26 @@ impl Manager {
         connect_password_prompt(
             &operation,
             move |operation, message, default_user, default_domain, flags| {
-                if first_ask.replace(false) {
-                    if let Some(credential) = saved_for_signal.clone() {
+                match decide_prompt(
+                    first_ask.as_ref(),
+                    asking_for_signal.as_ref(),
+                    saved_for_signal.is_some(),
+                ) {
+                    PromptDecision::UseSaved => {
+                        let credential = saved_for_signal
+                            .clone()
+                            .expect("saved credentials were selected");
                         apply_credential(operation, &credential);
                         supplied_for_signal.borrow_mut().replace(credential);
                         save_for_signal.set(false);
                         operation.reply(gio::MountOperationResult::Handled);
                         return;
                     }
-                }
-                if asking_for_signal.replace(true) {
-                    operation.reply(gio::MountOperationResult::Aborted);
-                    return;
+                    PromptDecision::Abort => {
+                        operation.reply(gio::MountOperationResult::Aborted);
+                        return;
+                    }
+                    PromptDecision::Ask => {}
                 }
                 let operation = operation.clone();
                 let supplied = supplied_for_signal.clone();
@@ -296,26 +354,32 @@ impl Manager {
             },
         );
 
-        match address
+        let outcome = match address
             .file()
             .mount_enclosing_volume_future(gio::MountMountFlags::NONE, Some(&operation))
             .await
         {
-            Ok(()) => {}
-            Err(error) if error.matches(gio::IOErrorEnum::AlreadyMounted) => {}
-            Err(error) => return Err(error.to_string()),
-        }
+            Ok(()) => MountOutcome::Mounted,
+            Err(error) if error.matches(gio::IOErrorEnum::AlreadyMounted) => {
+                MountOutcome::AlreadyMounted
+            }
+            Err(error) => MountOutcome::Failed(error.to_string()),
+        };
 
-        if save_requested.get() {
-            let credential = supplied.borrow().clone();
-            if let Some(credential) = credential {
-                if let Err(error) = self.store(settings, window, address, &credential).await {
-                    warning(
-                        window,
-                        crate::tr!("Пароль не сохранён"),
-                        crate::tr!("Подключение установлено. Проверьте настройки хранилища."),
-                        &error.to_string(),
-                    );
+        let supplied_credential = supplied.borrow().clone();
+        match complete_mount(outcome, save_requested.get(), supplied_credential.is_some()) {
+            MountCompletion::Failed(error) => return Err(error),
+            MountCompletion::Connected => {}
+            MountCompletion::StoreCredential => {
+                if let Some(credential) = supplied_credential {
+                    if let Err(error) = self.store(settings, window, address, &credential).await {
+                        warning(
+                            window,
+                            crate::tr!("Пароль не сохранён"),
+                            crate::tr!("Подключение установлено. Проверьте настройки хранилища."),
+                            &error.to_string(),
+                        );
+                    }
                 }
             }
         }
@@ -422,7 +486,7 @@ impl Manager {
             return Ok(Some(access));
         }
         for _ in 0..3 {
-            let Some(access) = ask_keepass_access(window, path, false, keyfile).await? else {
+            let Some((_, access)) = ask_keepass_access(window, path, false, keyfile).await? else {
                 return Ok(None);
             };
             let path_for_validate = path.to_path_buf();
@@ -539,7 +603,7 @@ pub(super) async fn ask_keepass_access(
     path: &std::path::Path,
     creating: bool,
     default_keyfile: Option<&Path>,
-) -> io::Result<Option<DatabaseAccess>> {
+) -> io::Result<Option<(PathBuf, DatabaseAccess)>> {
     let dialog = gtk::Dialog::builder()
         .title(if creating {
             crate::tr!("Создать базу KeePass")
@@ -568,16 +632,35 @@ pub(super) async fn ask_keepass_access(
     content.set_margin_bottom(12);
     content.set_margin_start(12);
     content.set_margin_end(12);
+    let database_path = Rc::new(RefCell::new(path.to_path_buf()));
     let detail = gtk::Label::builder()
-        .label(crate::trf!(
-            "База: {}",
-            path.file_name()
-                .map(|name| name.to_string_lossy())
-                .unwrap_or_else(|| path.to_string_lossy())
-        ))
+        .label(crate::trf!("База: {}", path.to_string_lossy()))
         .xalign(0.0)
+        .hexpand(true)
         .ellipsize(gtk::pango::EllipsizeMode::Middle)
         .build();
+    let database_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    database_row.append(&detail);
+    if creating {
+        let choose_database = gtk::Button::with_label(crate::tr!("Выбрать базу…"));
+        let choose_window = window.clone();
+        let choose_detail = detail.clone();
+        let choose_path = database_path.clone();
+        choose_database.connect_clicked(move |_| {
+            let window = choose_window.clone();
+            let detail = choose_detail.clone();
+            let database_path = choose_path.clone();
+            glib::spawn_future_local(async move {
+                if let Some(path) =
+                    super::network_favorites::choose_keepass_database(&window, true).await
+                {
+                    detail.set_text(&crate::trf!("База: {}", path.to_string_lossy()));
+                    *database_path.borrow_mut() = path;
+                }
+            });
+        });
+        database_row.append(&choose_database);
+    }
     let password = gtk::PasswordEntry::builder()
         .placeholder_text(crate::tr!(
             "Мастер-пароль (можно оставить пустым при keyfile)"
@@ -622,7 +705,7 @@ pub(super) async fn ask_keepass_access(
         .xalign(0.0)
         .wrap(true)
         .build();
-    content.append(&detail);
+    content.append(&database_row);
     content.append(&password);
     let repeat = gtk::PasswordEntry::builder()
         .placeholder_text(crate::tr!("Повторите мастер-пароль"))
@@ -642,6 +725,7 @@ pub(super) async fn ask_keepass_access(
         let password_text = password.text().to_string();
         let keyfile_text = keyfile.text().trim().to_string();
         let keyfile_path = (!keyfile_text.is_empty()).then(|| PathBuf::from(&keyfile_text));
+        let selected_database = database_path.borrow().clone();
         if password_text.is_empty() && keyfile_path.is_none() {
             note.set_text(crate::tr!("Введите мастер-пароль или выберите keyfile."));
         } else if password_text.len() > 1024 {
@@ -654,6 +738,15 @@ pub(super) async fn ask_keepass_access(
             ));
         } else if creating && password_text != repeat.text() {
             note.set_text(crate::tr!("Пароли не совпадают."));
+        } else if creating
+            && crate::settings::valid_keepass_path(selected_database.to_str().unwrap_or_default())
+                .is_none()
+        {
+            note.set_text(crate::tr!("Выберите локальный файл с расширением .kdbx."));
+        } else if creating && selected_database.try_exists().unwrap_or(false) {
+            note.set_text(crate::tr!(
+                "Файл базы уже существует. Выберите другое имя или подключите существующую базу."
+            ));
         } else if keyfile_path.as_ref().is_some_and(|path| {
             crate::settings::valid_keepass_keyfile_path(path.to_str().unwrap_or_default()).is_none()
                 || !std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file())
@@ -667,6 +760,7 @@ pub(super) async fn ask_keepass_access(
     let password_value = password.text().to_string();
     let keyfile_text = keyfile.text().trim().to_string();
     let keyfile = (!keyfile_text.is_empty()).then(|| PathBuf::from(keyfile_text));
+    let selected_database = database_path.borrow().clone();
     password.set_text("");
     dialog.close();
     let password = Zeroizing::new(password_value);
@@ -678,7 +772,7 @@ pub(super) async fn ask_keepass_access(
             "Укажите мастер-пароль, существующий keyfile или оба компонента."
         ))
     })?;
-    Ok(Some(access))
+    Ok(Some((selected_database, access)))
 }
 
 async fn ask_network_credential(
@@ -782,4 +876,80 @@ fn warning(window: &gtk::ApplicationWindow, title: &str, text: &str, detail: &st
     dialog.add_button(crate::tr!("Готово"), gtk::ResponseType::Close);
     dialog.connect_response(|dialog, _| dialog.close());
     dialog.present();
+}
+
+#[cfg(test)]
+mod mount_decision_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn saved_credentials_are_tried_once_before_asking_again() {
+        let first_ask = Cell::new(true);
+        let asking = Cell::new(false);
+
+        assert_eq!(
+            decide_prompt(&first_ask, &asking, true),
+            PromptDecision::UseSaved
+        );
+        assert_eq!(
+            decide_prompt(&first_ask, &asking, true),
+            PromptDecision::Ask
+        );
+    }
+
+    #[test]
+    fn concurrent_password_prompts_are_aborted() {
+        let first_ask = Cell::new(true);
+        let asking = Cell::new(false);
+
+        assert_eq!(
+            decide_prompt(&first_ask, &asking, false),
+            PromptDecision::Ask
+        );
+        assert_eq!(
+            decide_prompt(&first_ask, &asking, false),
+            PromptDecision::Abort
+        );
+    }
+
+    #[test]
+    fn successful_first_mount_stores_requested_credentials() {
+        assert_eq!(
+            complete_mount(MountOutcome::Mounted, true, true),
+            MountCompletion::StoreCredential
+        );
+    }
+
+    #[test]
+    fn already_mounted_reconnection_does_not_store_credentials() {
+        assert_eq!(
+            complete_mount(MountOutcome::AlreadyMounted, true, true),
+            MountCompletion::Connected
+        );
+    }
+
+    #[test]
+    fn cancelled_mount_does_not_store_credentials() {
+        assert_eq!(
+            complete_mount(
+                MountOutcome::Failed("Operation was cancelled".into()),
+                true,
+                true
+            ),
+            MountCompletion::Failed("Operation was cancelled".into())
+        );
+    }
+
+    #[test]
+    fn unreachable_nas_returns_the_mount_error() {
+        assert_eq!(
+            complete_mount(
+                MountOutcome::Failed("Host is unreachable".into()),
+                true,
+                true
+            ),
+            MountCompletion::Failed("Host is unreachable".into())
+        );
+    }
 }

@@ -1,30 +1,35 @@
-use super::{Commander, file_menu, path_label};
-use crate::file_commands::{RenameReport, RenameUndo};
+use super::{Commander, file_menu};
+use crate::file_commands::{HistoryEntry, RenameReport};
 use gtk::{gio, prelude::*};
-use std::{io, rc::Rc, sync::Arc};
+use std::{io, rc::Rc};
 
-pub(super) const ACTION: &str = "undo-rename";
-const TITLE: &str = "Отмена переименования";
+pub(super) const ACTION: &str = "undo";
+pub(super) const REDO_ACTION: &str = "redo";
 
 fn ready(state: &Commander) -> bool {
     !state.file_operations_busy() && !state.workspaces.is_restoring()
 }
 
-pub(super) fn update_action(state: &Commander) {
+fn set_enabled(state: &Commander, id: &str, enabled: bool) {
     if let Some(action) = state
         .window
         .upgrade()
-        .and_then(|window| window.lookup_action(ACTION))
+        .and_then(|window| window.lookup_action(id))
         .and_downcast::<gio::SimpleAction>()
     {
-        action.set_enabled(ready(state) && state.last_rename.borrow().is_some());
+        action.set_enabled(enabled);
     }
 }
 
-fn remember(state: &Commander, undo: RenameUndo) {
-    state
-        .last_rename
-        .replace((!undo.is_empty()).then(|| Arc::new(undo)));
+pub(super) fn update_action(state: &Commander) {
+    let history = state.operation_history.borrow();
+    let enabled = ready(state);
+    set_enabled(state, ACTION, enabled && history.can_undo());
+    set_enabled(state, REDO_ACTION, enabled && history.can_redo());
+}
+
+pub(super) fn record(state: &Commander, entry: HistoryEntry) {
+    state.operation_history.borrow_mut().record(entry);
     update_action(state);
 }
 
@@ -40,14 +45,14 @@ pub(super) fn perform(
             error,
         } = report;
         let can_undo = !undo.is_empty();
-        if changed != 0 {
-            remember(state, undo);
+        if changed != 0 && can_undo {
+            record(state, HistoryEntry::rename(title.to_owned(), undo));
         }
         let message = if changed == 0 && error.is_none() {
             crate::tr!("Имена не изменились.").to_owned()
         } else if can_undo {
             crate::trf!(
-                "Переименовано: {changed}. Ctrl+Z — вернуть прежние имена.",
+                "Переименовано: {changed}. Ctrl+Z — отменить, Ctrl+Shift+Z — повторить.",
                 changed = changed
             )
         } else {
@@ -60,77 +65,126 @@ pub(super) fn perform(
     });
 }
 
-pub(super) fn confirm(state: &Rc<Commander>) {
+pub(super) fn confirm(state: &Rc<Commander>, redo: bool) {
     if !ready(state) {
         state.set_status(crate::tr!("Дождитесь завершения текущей операции."));
         return;
     }
-    let Some(undo) = state.last_rename.borrow().clone() else {
-        state.set_status(crate::tr!("Нет локального переименования для отмены."));
+    let history = state.operation_history.borrow();
+    let entry = if redo {
+        history.peek_redo()
+    } else {
+        history.peek_undo()
+    };
+    let Some(entry) = entry else {
+        state.set_status(if redo {
+            crate::tr!("Нет операции для повтора.")
+        } else {
+            crate::tr!("Нет операции для отмены.")
+        });
         return;
     };
-    let count = undo.len();
-    let mut detail = crate::trf!("Объектов: {count}", count = count);
-    for (from, to) in undo.paths().take(3) {
-        detail.push_str(&format!("\n{} → {}", path_label(from), path_label(to)));
-    }
-    if count > 3 {
-        detail.push_str(&crate::trf!("\nИ ещё: {}.", count - 3));
-    }
-    detail.push_str(crate::tr!(
-        "\n\nЕсли объект изменился или прежнее имя занято, имена не вернутся."
-    ));
-    let expected = Arc::downgrade(&undo);
+    let description = entry.description().to_owned();
+    let count = entry.len();
+    drop(history);
+
+    let (title, caption, detail) = if redo {
+        (
+            crate::tr!("Повторить операцию?"),
+            crate::tr!("Повторить"),
+            format!(
+                "{}\n{}\n\n{}",
+                crate::trf!(
+                    "Повторить операцию «{description}»?",
+                    description = description
+                ),
+                crate::trf!("Объектов: {count}", count = count),
+                crate::tr!(
+                    "Если объект изменился или имя уже занято, повтор будет остановлен без перезаписи."
+                )
+            ),
+        )
+    } else {
+        (
+            crate::tr!("Отменить операцию?"),
+            crate::tr!("Отменить"),
+            format!(
+                "{}\n{}\n\n{}",
+                crate::trf!(
+                    "Отменить операцию «{description}»?",
+                    description = description
+                ),
+                crate::trf!("Объектов: {count}", count = count),
+                crate::tr!(
+                    "Если объект изменился или имя уже занято, отмена остановится без удаления чужих данных."
+                )
+            ),
+        )
+    };
     let weak = Rc::downgrade(state);
-    state.confirm(
-        crate::tr!("Вернуть прежние имена?"),
-        &detail,
-        crate::tr!("Вернуть имена"),
-        false,
-        false,
-        move || {
-            let Some(state) = weak.upgrade() else {
-                return;
-            };
-            if !ready(&state) {
-                state.set_status(crate::tr!("Дождитесь завершения текущей операции."));
-                return;
+    state.confirm(title, &detail, caption, false, false, move || {
+        let Some(state) = weak.upgrade() else {
+            return;
+        };
+        if !ready(&state) {
+            state.set_status(crate::tr!("Дождитесь завершения текущей операции."));
+            return;
+        }
+        let entry = {
+            let mut history = state.operation_history.borrow_mut();
+            if redo {
+                history.take_redo()
+            } else {
+                history.take_undo()
             }
-            let mut slot = state.last_rename.borrow_mut();
-            if !slot
-                .as_ref()
-                .is_some_and(|current| expected.ptr_eq(&Arc::downgrade(current)))
-            {
-                drop(slot);
-                state.set_status(crate::tr!(
-                    "Последнее переименование изменилось. Откройте отмену заново."
-                ));
-                return;
-            }
-            let undo = slot.take().unwrap();
-            drop(slot);
-            file_menu::run(
-                &state,
-                crate::tr!(TITLE),
-                move || {
-                    let mut undo = Arc::unwrap_or_clone(undo);
-                    let result = undo.revert();
-                    Ok((undo, result))
-                },
-                |state, title, (undo, result)| {
-                    remember(state, undo);
-                    match result {
-                        Ok(count) => state
-                            .set_status(&crate::trf!("Возвращено имён: {count}.", count = count)),
-                        Err(error) => {
-                            state.set_status(crate::tr!(
-                                "Не удалось завершить отмену переименования."
-                            ));
-                            state.show_error(title, &error.to_string(), true);
-                        }
+        };
+        let Some(entry) = entry else {
+            state.set_status(if redo {
+                crate::tr!("Нет операции для повтора.")
+            } else {
+                crate::tr!("Нет операции для отмены.")
+            });
+            return;
+        };
+        let operation_title = if redo {
+            crate::tr!("Повтор операции")
+        } else {
+            crate::tr!("Отмена операции")
+        };
+        file_menu::run(
+            &state,
+            operation_title,
+            move || {
+                let mut entry = entry;
+                let result = if redo { entry.redo() } else { entry.undo() };
+                Ok((entry, result))
+            },
+            move |state, title, (entry, result)| {
+                let result = {
+                    let mut history = state.operation_history.borrow_mut();
+                    if redo {
+                        history.finish_redo(entry, result)
+                    } else {
+                        history.finish_undo(entry, result)
                     }
-                },
-            );
-        },
-    );
+                };
+                state.update_buttons();
+                match result {
+                    Ok(count) if redo => state
+                        .set_status(&crate::trf!("Повторено действий: {count}.", count = count)),
+                    Ok(count) => {
+                        state.set_status(&crate::trf!("Отменено действий: {count}.", count = count))
+                    }
+                    Err(error) => {
+                        state.set_status(if redo {
+                            crate::tr!("Не удалось повторить операцию.")
+                        } else {
+                            crate::tr!("Не удалось отменить операцию.")
+                        });
+                        state.show_error(title, &error.to_string(), true);
+                    }
+                }
+            },
+        );
+    });
 }

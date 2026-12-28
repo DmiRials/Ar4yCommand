@@ -1,4 +1,9 @@
-use std::{cell::RefCell, collections::HashMap, path::PathBuf, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    path::PathBuf,
+    rc::Rc,
+};
 
 use gtk::{gdk, glib};
 
@@ -65,6 +70,29 @@ fn make_swatch(size: i32, color: Option<&str>) -> gtk::Box {
     swatch.add_css_class("label-color-swatch");
     apply_color(&swatch, color);
     swatch
+}
+
+fn rgba_from_hex(value: &str) -> Option<gdk::RGBA> {
+    let color = files::normalize_label(value)?;
+    let red = u8::from_str_radix(&color[1..3], 16).ok()?;
+    let green = u8::from_str_radix(&color[3..5], 16).ok()?;
+    let blue = u8::from_str_radix(&color[5..7], 16).ok()?;
+    Some(gdk::RGBA::new(
+        f32::from(red) / 255.0,
+        f32::from(green) / 255.0,
+        f32::from(blue) / 255.0,
+        1.0,
+    ))
+}
+
+fn hex_from_rgba(color: &gdk::RGBA) -> String {
+    let channel = |value: f32| (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+    format!(
+        "#{:02X}{:02X}{:02X}",
+        channel(color.red()),
+        channel(color.green()),
+        channel(color.blue())
+    )
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -198,6 +226,30 @@ pub(super) fn open(state: &Rc<Commander>, items: Vec<(PathBuf, files::FileIdenti
             .hexpand(true)
             .build();
         let preview = make_swatch(22, current_color);
+        let picker = gtk::ColorButton::builder()
+            .title(crate::tr!("Цветовая метка"))
+            .tooltip_text(crate::tr!("Пользовательский цвет"))
+            .use_alpha(false)
+            .build();
+        picker.set_rgba(
+            &current_color
+                .and_then(rgba_from_hex)
+                .unwrap_or_else(|| rgba_from_hex("#66A7FF").expect("built-in colour is valid")),
+        );
+        if let Some(button) = picker.first_child().and_downcast::<gtk::Button>() {
+            button.update_property(&[gtk::accessible::Property::Label(crate::tr!(
+                "Пользовательский цвет"
+            ))]);
+            let button = button.downgrade();
+            let describe = move |picker: &gtk::ColorButton| {
+                if let Some(button) = button.upgrade() {
+                    let value = hex_from_rgba(&picker.rgba());
+                    button.update_property(&[gtk::accessible::Property::Description(&value)]);
+                }
+            };
+            describe(&picker);
+            picker.connect_rgba_notify(describe);
+        }
         let entry = gtk::Entry::builder()
             .placeholder_text(if current == CommonLabel::Mixed {
                 crate::tr!("Смешанная метка")
@@ -213,6 +265,7 @@ pub(super) fn open(state: &Rc<Commander>, items: Vec<(PathBuf, files::FileIdenti
         ))]);
         custom.append(&custom_label);
         custom.append(&preview);
+        custom.append(&picker);
         custom.append(&entry);
         content.append(&custom);
 
@@ -250,7 +303,20 @@ pub(super) fn open(state: &Rc<Commander>, items: Vec<(PathBuf, files::FileIdenti
             let color = color.clone();
             button.connect_clicked(move |_| entry.set_text(&color));
         }
+        let syncing = Rc::new(Cell::new(false));
+        let syncing_for_picker = syncing.clone();
+        let entry_for_picker = entry.clone();
+        picker.connect_color_set(move |picker| {
+            if syncing_for_picker.get() {
+                return;
+            }
+            let value = hex_from_rgba(&picker.rgba());
+            syncing_for_picker.set(true);
+            entry_for_picker.set_text(&value);
+            syncing_for_picker.set(false);
+        });
         let refresh = refresh_selection.clone();
+        let picker_for_entry = picker.clone();
         entry.connect_changed(move |entry| {
             let text = entry.text();
             let normalized = if text.trim().is_empty() {
@@ -258,6 +324,13 @@ pub(super) fn open(state: &Rc<Commander>, items: Vec<(PathBuf, files::FileIdenti
             } else {
                 files::normalize_label(&text)
             };
+            if !syncing.get() {
+                if let Some(rgba) = normalized.as_deref().and_then(rgba_from_hex) {
+                    syncing.set(true);
+                    picker_for_entry.set_rgba(&rgba);
+                    syncing.set(false);
+                }
+            }
             apply_color(&preview, normalized.as_deref());
             save.set_sensitive(text.trim().is_empty() || normalized.is_some());
             refresh(&text);
@@ -301,7 +374,9 @@ pub(super) fn open(state: &Rc<Commander>, items: Vec<(PathBuf, files::FileIdenti
 
 #[cfg(test)]
 mod tests {
-    use super::{CommonLabel, common_label, read_labels, write_labels};
+    use super::{
+        CommonLabel, common_label, hex_from_rgba, read_labels, rgba_from_hex, write_labels,
+    };
     use crate::files::{FileIdentity, write_label};
     use std::{fs, io};
 
@@ -321,6 +396,18 @@ mod tests {
             common_label(&[Some("#FF667A".into()), Some("#66A7FF".into())]),
             CommonLabel::Mixed
         );
+    }
+
+    #[test]
+    fn system_color_picker_and_hex_field_share_the_same_normalized_color() {
+        let rgba = rgba_from_hex("66a7ff").expect("valid colour");
+        assert_eq!(hex_from_rgba(&rgba), "#66A7FF");
+        assert_eq!(
+            rgba_from_hex("#FF667A").map(|value| hex_from_rgba(&value)),
+            Some("#FF667A".to_owned())
+        );
+        assert!(rgba_from_hex("#12345").is_none());
+        assert!(rgba_from_hex("not-a-colour").is_none());
     }
 
     #[test]

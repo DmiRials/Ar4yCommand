@@ -17,6 +17,12 @@
   <launchable type="desktop-id">com.ar4y.Ar4yCommander.desktop</launchable>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.3.4" date="2026-12-28">
+      <description>
+        <p>Manage WDX plugins from multiple HTTPS catalogs with updates, rollback, dependencies and signature checks. Preserve ACL, extended attributes, hard links, comments and color labels during file operations, install external language packs, and choose KeePass database paths reliably.</p>
+        <p xml:lang="ru">Управляйте WDX-плагинами из нескольких HTTPS-каталогов с обновлением, откатом, зависимостями и проверкой подписи. Сохраняйте ACL, расширенные атрибуты, жёсткие ссылки, комментарии и цветовые метки при файловых операциях, устанавливайте внешние языковые пакеты и надёжно выбирайте путь к базе KeePass.</p>
+      </description>
+    </release>
     <release version="0.3.3" date="2026-12-25">
       <description>
         <p>Cache image thumbnails on disk, select the interface language from the system locale, show installation diagnostics in About, and keep a sanitized update log with a safe in-app restart after installation. Color labels now offer a batch dialog and pin removal is available from the central rail context menu.</p>

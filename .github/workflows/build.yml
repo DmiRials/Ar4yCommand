@@ -10,6 +10,20 @@ permissions:
   contents: read
 
 jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      checks: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          ignore: RUSTSEC-2026-0543
+
   deb:
     strategy:
       fail-fast: false
@@ -29,6 +43,8 @@ jobs:
           rustup component add rustfmt clippy --toolchain 1.88.0
           rustup default 1.88.0
           sh packaging/verify-version.sh
+          sh packaging/test-release-scripts.sh
+          sh packaging/verify-source-archive.sh
           cargo fmt --check
           cargo test --locked
           cargo clippy --locked --all-targets -- -D warnings
@@ -131,7 +147,7 @@ jobs:
           version=$(sed -n 's/^version = "\([0-9][0-9.]*\)"/\1/p' Cargo.toml | head -n1)
           test -n "$version"
           mkdir -p rpm/SOURCES rpm/output
-          git archive --prefix="ar4ycommander-$version/" --format=tar.gz HEAD > "rpm/SOURCES/ar4ycommander-$version.tar.gz"
+          sh packaging/build-source-archive.sh "rpm/SOURCES/ar4ycommander-$version.tar.gz"
           sh packaging/pull-image.sh fedora:44
           docker run --rm --volume "$PWD:/workspace" --env RELEASE_VERSION="$version" fedora:44 bash -euc '
             dnf -y --disablerepo=fedora-cisco-openh264 --setopt=install_weak_deps=False install rpm-build redhat-rpm-config cargo gcc gtk4-devel vte291-gtk4-devel libsecret-devel libX11-devel make pkgconf-pkg-config xorg-x11-server-Xvfb xorg-x11-xauth xdotool dbus-daemon dejavu-sans-fonts desktop-file-utils weston
@@ -227,10 +243,12 @@ jobs:
 
   release:
     if: github.ref_type == 'tag'
-    needs: [deb, debian12, rpm, flatpak, distributions]
+    needs: [audit, deb, debian12, rpm, flatpak, distributions]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -245,7 +263,14 @@ jobs:
           version=$(sed -n 's/^version = "\([0-9][0-9.]*\)"/\1/p' Cargo.toml | head -n1)
           sh packaging/verify-version.sh "$GITHUB_REF_NAME"
           test "$GITHUB_REF_NAME" = "v$version"
-          git archive --prefix="ar4ycommander-$version/" --format=tar.gz HEAD > "release/ar4ycommander-$version-source.tar.gz"
+          sh packaging/build-source-archive.sh "release/ar4ycommander-$version-source.tar.gz"
           cp LICENSE release/LICENSE
-          (cd release && sha256sum -- * > SHA256SUMS)
+          sh packaging/generate-checksums.sh release
+          sh packaging/verify-checksums.sh release
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
+        with:
+          subject-checksums: release/SHA256SUMS
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
           gh release create --verify-tag --notes-from-tag -- "$GITHUB_REF_NAME" release/*

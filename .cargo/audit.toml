@@ -1,0 +1,5 @@
+[advisories]
+# RUSTSEC-2026-0543 marks chrono 0.4.46 as unmaintained. It is pulled in
+# transitively by keepass 0.8.7, the current release, and has no fixed upgrade.
+# Keep this exception narrowly scoped; remove it when keepass replaces chrono.
+ignore = ["RUSTSEC-2026-0543"]

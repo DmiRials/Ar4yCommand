@@ -811,7 +811,7 @@ impl Settings {
         }
     }
 
-    pub fn plugin_sources(&self) -> Vec<String> {
+    pub fn plugin_source_entries(&self) -> Vec<crate::plugins::PluginSource> {
         let mut sources = Vec::new();
         for index in 0..crate::plugins::MAX_SOURCES {
             let Ok(value) = self.data.string("Plugin sources", &index.to_string()) else {
@@ -819,29 +819,106 @@ impl Settings {
             };
             let value = value.trim();
             if crate::plugins::valid_source_url(value).is_ok()
-                && !sources.iter().any(|source| source == value)
+                && !sources
+                    .iter()
+                    .any(|source: &crate::plugins::PluginSource| source.url == value)
             {
-                sources.push(value.to_owned());
+                let enabled = self
+                    .data
+                    .boolean("Plugin sources", &format!("enabled-{index}"))
+                    .unwrap_or(true);
+                sources.push(crate::plugins::PluginSource::new(value, enabled));
             }
         }
         sources
     }
 
-    pub fn set_plugin_sources(&self, sources: &[String]) {
+    pub fn set_plugin_source_entries(&self, sources: &[crate::plugins::PluginSource]) {
         let _ = self.data.remove_group("Plugin sources");
-        let mut saved = Vec::new();
+        let mut saved = Vec::<String>::new();
         for source in sources {
-            let source = source.trim();
-            if saved.len() >= crate::plugins::MAX_SOURCES {
-                break;
-            }
-            if crate::plugins::valid_source_url(source).is_ok()
-                && !saved.iter().any(|item| item == source)
+            if saved.len() >= crate::plugins::MAX_SOURCES
+                || source.validate().is_err()
+                || saved.iter().any(|url| url == &source.url)
             {
-                saved.push(source.to_owned());
-                self.data
-                    .set_string("Plugin sources", &(saved.len() - 1).to_string(), source);
+                continue;
             }
+            let index = saved.len();
+            saved.push(source.url.clone());
+            self.data
+                .set_string("Plugin sources", &index.to_string(), &source.url);
+            self.data.set_boolean(
+                "Plugin sources",
+                &format!("enabled-{index}"),
+                source.enabled,
+            );
+        }
+    }
+
+    pub fn plugin_sha256_allowlist(&self) -> Vec<String> {
+        (0..256)
+            .filter_map(|index| {
+                self.data
+                    .string("Plugin security", &format!("allow-sha256-{index}"))
+                    .ok()
+            })
+            .map(|value| value.trim().to_ascii_lowercase())
+            .filter(|value| value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .collect()
+    }
+
+    pub fn set_plugin_sha256_allowlist(&self, values: &[String]) {
+        let _ = self.data.remove_group("Plugin security");
+        let mut saved = Vec::<String>::new();
+        for value in values {
+            let value = value.trim().to_ascii_lowercase();
+            if saved.len() >= 256
+                || value.len() != 64
+                || !value.bytes().all(|byte| byte.is_ascii_hexdigit())
+                || saved.contains(&value)
+            {
+                continue;
+            }
+            let index = saved.len();
+            saved.push(value.clone());
+            self.data
+                .set_string("Plugin security", &format!("allow-sha256-{index}"), &value);
+        }
+    }
+
+    pub fn plugin_trusted_public_keys(&self) -> Vec<String> {
+        let mut saved = Vec::new();
+        for index in 0..crate::plugins::MAX_TRUSTED_PUBLIC_KEYS {
+            let Ok(value) = self
+                .data
+                .string("Plugin signatures", &format!("trusted-{index}"))
+            else {
+                continue;
+            };
+            let Some(value) = crate::plugins::normalize_ed25519_public_key(&value) else {
+                continue;
+            };
+            if !saved.contains(&value) {
+                saved.push(value);
+            }
+        }
+        saved
+    }
+
+    pub fn set_plugin_trusted_public_keys(&self, values: &[String]) {
+        let _ = self.data.remove_group("Plugin signatures");
+        let mut saved = Vec::<String>::new();
+        for value in values {
+            let Some(value) = crate::plugins::normalize_ed25519_public_key(value) else {
+                continue;
+            };
+            if saved.len() >= crate::plugins::MAX_TRUSTED_PUBLIC_KEYS || saved.contains(&value) {
+                continue;
+            }
+            let index = saved.len();
+            self.data
+                .set_string("Plugin signatures", &format!("trusted-{index}"), &value);
+            saved.push(value);
         }
     }
 
@@ -979,4 +1056,45 @@ fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
     temp.as_file().sync_all()?;
     temp.persist(path)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod plugin_security_tests {
+    use super::Settings;
+
+    #[test]
+    fn trusted_plugin_keys_round_trip_without_clearing_the_sha256_allowlist() {
+        let settings = Settings::from_serialized("");
+        let hash = "a".repeat(64);
+        let key = "AB".repeat(32);
+        settings.set_plugin_sha256_allowlist(std::slice::from_ref(&hash));
+        settings.set_plugin_trusted_public_keys(&[key.clone(), key.clone(), "not-a-key".into()]);
+
+        assert_eq!(settings.plugin_trusted_public_keys(), ["ab".repeat(32)]);
+        let restored = Settings::from_serialized(&settings.serialized());
+        assert_eq!(restored.plugin_trusted_public_keys(), ["ab".repeat(32)]);
+        assert_eq!(restored.plugin_sha256_allowlist(), [hash]);
+    }
+
+    #[test]
+    fn trusted_plugin_keys_are_capped_and_invalid_values_are_ignored() {
+        let settings = Settings::from_serialized("");
+        let keys = (0..40)
+            .map(|value| format!("{value:064x}"))
+            .chain(std::iter::once("invalid".into()))
+            .collect::<Vec<_>>();
+
+        settings.set_plugin_trusted_public_keys(&keys);
+
+        assert_eq!(
+            settings.plugin_trusted_public_keys().len(),
+            crate::plugins::MAX_TRUSTED_PUBLIC_KEYS
+        );
+        assert!(
+            settings
+                .plugin_trusted_public_keys()
+                .iter()
+                .all(|key| key.len() == 64 && key.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        );
+    }
 }

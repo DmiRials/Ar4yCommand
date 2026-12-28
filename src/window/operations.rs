@@ -692,7 +692,15 @@ impl Commander {
                 }
                 state.update_buttons();
                 match result {
-                    Ok(report) => {
+                    Ok(mut report) => {
+                        let undo_unavailable = report.undo_unavailable;
+                        let undo = std::mem::take(&mut report.undo);
+                        if !undo.is_empty() {
+                            rename_undo::record(
+                                &state,
+                                crate::file_commands::HistoryEntry::new(operation.clone(), undo),
+                            );
+                        }
                         let failed = report.failures.len();
                         let mut text = if report.cancelled {
                             crate::trf!(
@@ -713,6 +721,12 @@ impl Commander {
                         };
                         if report.journal_error.is_some() {
                             text.push_str(crate::tr!(" Не удалось сохранить журнал операций."));
+                        }
+                        if undo_unavailable > 0 {
+                            text.push_str(&crate::trf!(
+                                " Отмена недоступна для выполненных объектов: {undo_unavailable}.",
+                                undo_unavailable = undo_unavailable
+                            ));
                         }
                         state.set_status(&text);
                         if let Some(window) = state.window.upgrade().filter(|w| !w.is_active()) {

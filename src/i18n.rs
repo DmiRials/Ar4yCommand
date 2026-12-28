@@ -1,8 +1,12 @@
-use serde::Deserialize;
-use std::collections::HashMap;
+use serde::de::{self, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer};
+use std::collections::{HashMap, HashSet};
 use std::env;
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::fmt;
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{OnceLock, RwLock};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Language {
@@ -58,28 +62,355 @@ impl Language {
             _ => None,
         }
     }
+}
 
-    fn index(self) -> u8 {
+pub const LANGUAGE_PACK_LIMIT: u64 = 4 * 1024 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LanguageInfo {
+    pub code: String,
+    pub name: String,
+    pub builtin: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LanguagePackError {
+    Io(String),
+    TooLarge,
+    InvalidUtf8,
+    InvalidJson(String),
+    InvalidCode,
+    ReservedCode(String),
+    InvalidName,
+    MissingKeys(usize),
+    ExtraKeys(usize),
+    EmptyTranslation(String),
+    PlaceholderMismatch(String),
+}
+
+impl fmt::Display for LanguagePackError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Russian => 0,
-            Self::English => 1,
-            Self::German => 2,
-            Self::Spanish => 3,
-            Self::French => 4,
-            Self::Ukrainian => 5,
+            Self::Io(error) => write!(formatter, "Ошибка чтения или записи: {error}"),
+            Self::TooLarge => write!(
+                formatter,
+                "Файл языкового пакета превышает допустимый размер {} МиБ.",
+                LANGUAGE_PACK_LIMIT / (1024 * 1024)
+            ),
+            Self::InvalidUtf8 => {
+                formatter.write_str("Файл языкового пакета должен быть в кодировке UTF-8.")
+            }
+            Self::InvalidJson(error) => write!(formatter, "Некорректный JSON: {error}"),
+            Self::InvalidCode => formatter.write_str(
+                "Код языка должен состоять из 2–32 латинских букв, цифр, дефиса или подчёркивания.",
+            ),
+            Self::ReservedCode(code) => write!(
+                formatter,
+                "Языковой пакет не может заменить встроенный язык «{code}»."
+            ),
+            Self::InvalidName => {
+                formatter.write_str("Укажите название языка длиной до 128 символов.")
+            }
+            Self::MissingKeys(count) => {
+                write!(formatter, "В языковом пакете отсутствует строк: {count}.")
+            }
+            Self::ExtraKeys(count) => write!(
+                formatter,
+                "В языковом пакете найдено неизвестных строк: {count}."
+            ),
+            Self::EmptyTranslation(key) => {
+                write!(formatter, "Пустой перевод для строки «{key}».")
+            }
+            Self::PlaceholderMismatch(key) => write!(
+                formatter,
+                "Не совпадают подстановки в переводе строки «{key}»."
+            ),
         }
     }
+}
 
-    fn from_index(index: u8) -> Self {
-        match index {
-            1 => Self::English,
-            2 => Self::German,
-            3 => Self::Spanish,
-            4 => Self::French,
-            5 => Self::Ukrainian,
-            _ => Self::Russian,
+impl std::error::Error for LanguagePackError {}
+
+#[derive(Debug, PartialEq, Eq)]
+struct LanguagePack {
+    code: String,
+    name: String,
+    translations: HashMap<String, String>,
+}
+
+#[derive(Debug)]
+struct ExternalLanguage {
+    name: String,
+    translations: HashMap<String, &'static str>,
+}
+
+struct RawLanguagePack {
+    code: String,
+    name: String,
+    translations: UniqueTranslations,
+}
+
+struct UniqueTranslations(HashMap<String, String>);
+
+impl<'de> Deserialize<'de> for UniqueTranslations {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct UniqueTranslationsVisitor;
+
+        impl<'de> Visitor<'de> for UniqueTranslationsVisitor {
+            type Value = UniqueTranslations;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("объект с уникальными строковыми ключами и переводами")
+            }
+
+            fn visit_map<M>(self, mut map: M) -> Result<Self::Value, M::Error>
+            where
+                M: MapAccess<'de>,
+            {
+                let mut values = HashMap::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    let value = map.next_value::<String>()?;
+                    if values.insert(key.clone(), value).is_some() {
+                        return Err(de::Error::custom(format!(
+                            "повторяющийся ключ перевода {key:?}"
+                        )));
+                    }
+                }
+                Ok(UniqueTranslations(values))
+            }
+        }
+
+        deserializer.deserialize_map(UniqueTranslationsVisitor)
+    }
+}
+
+impl<'de> Deserialize<'de> for RawLanguagePack {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct RawLanguagePackVisitor;
+
+        impl<'de> Visitor<'de> for RawLanguagePackVisitor {
+            type Value = RawLanguagePack;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("языковой пакет с полями code, name и translations")
+            }
+
+            fn visit_map<M>(self, mut map: M) -> Result<Self::Value, M::Error>
+            where
+                M: MapAccess<'de>,
+            {
+                let mut code = None;
+                let mut name = None;
+                let mut translations = None;
+                while let Some(field) = map.next_key::<String>()? {
+                    match field.as_str() {
+                        "code" => {
+                            if code.replace(map.next_value()?).is_some() {
+                                return Err(de::Error::duplicate_field("code"));
+                            }
+                        }
+                        "name" => {
+                            if name.replace(map.next_value()?).is_some() {
+                                return Err(de::Error::duplicate_field("name"));
+                            }
+                        }
+                        "translations" => {
+                            if translations.replace(map.next_value()?).is_some() {
+                                return Err(de::Error::duplicate_field("translations"));
+                            }
+                        }
+                        _ => {
+                            return Err(de::Error::unknown_field(
+                                &field,
+                                &["code", "name", "translations"],
+                            ));
+                        }
+                    }
+                }
+                Ok(RawLanguagePack {
+                    code: code.ok_or_else(|| de::Error::missing_field("code"))?,
+                    name: name.ok_or_else(|| de::Error::missing_field("name"))?,
+                    translations: translations
+                        .ok_or_else(|| de::Error::missing_field("translations"))?,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(RawLanguagePackVisitor)
+    }
+}
+
+fn validate_language_code(value: &str) -> Result<String, LanguagePackError> {
+    let code = value.trim();
+    if !(2..=32).contains(&code.len())
+        || !code.as_bytes()[0].is_ascii_alphabetic()
+        || !code
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        return Err(LanguagePackError::InvalidCode);
+    }
+    Ok(code.to_ascii_lowercase())
+}
+
+fn placeholder_signature(text: &str) -> Vec<&str> {
+    let mut result = Vec::new();
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] != b'{' {
+            index += 1;
+            continue;
+        }
+        if bytes.get(index + 1) == Some(&b'{') {
+            index += 2;
+            continue;
+        }
+        if let Some(offset) = bytes[index + 1..].iter().position(|byte| *byte == b'}') {
+            let end = index + 1 + offset;
+            result.push(&text[index + 1..end]);
+            index = end + 1;
+        } else {
+            break;
         }
     }
+    result
+}
+
+fn validate_language_pack(
+    bytes: &[u8],
+    reference: &HashMap<String, String>,
+) -> Result<LanguagePack, LanguagePackError> {
+    if bytes.len() as u64 > LANGUAGE_PACK_LIMIT {
+        return Err(LanguagePackError::TooLarge);
+    }
+    std::str::from_utf8(bytes).map_err(|_| LanguagePackError::InvalidUtf8)?;
+    let raw: RawLanguagePack = serde_json::from_slice(bytes)
+        .map_err(|error| LanguagePackError::InvalidJson(error.to_string()))?;
+    let code = validate_language_code(&raw.code)?;
+    if Language::from_code(&code).is_some() {
+        return Err(LanguagePackError::ReservedCode(code));
+    }
+    let name = raw.name.trim();
+    if name.is_empty() || name.chars().count() > 128 || name.chars().any(char::is_control) {
+        return Err(LanguagePackError::InvalidName);
+    }
+    let translations = raw.translations.0;
+    let reference_keys = reference.keys().map(String::as_str).collect::<HashSet<_>>();
+    let missing = reference_keys
+        .iter()
+        .filter(|key| !translations.contains_key(**key))
+        .count();
+    if missing > 0 {
+        return Err(LanguagePackError::MissingKeys(missing));
+    }
+    let extra = translations
+        .keys()
+        .filter(|key| !reference_keys.contains(key.as_str()))
+        .count();
+    if extra > 0 {
+        return Err(LanguagePackError::ExtraKeys(extra));
+    }
+    for (key, source) in reference {
+        let translated = translations
+            .get(key)
+            .expect("missing keys were checked above");
+        if translated.trim().is_empty() {
+            return Err(LanguagePackError::EmptyTranslation(key.clone()));
+        }
+        if placeholder_signature(translated) != placeholder_signature(source) {
+            return Err(LanguagePackError::PlaceholderMismatch(key.clone()));
+        }
+    }
+    Ok(LanguagePack {
+        code,
+        name: name.to_owned(),
+        translations,
+    })
+}
+
+fn read_language_pack(
+    path: &Path,
+    reference: &HashMap<String, String>,
+) -> Result<LanguagePack, LanguagePackError> {
+    let file = File::open(path).map_err(|error| LanguagePackError::Io(error.to_string()))?;
+    let mut bytes = Vec::new();
+    file.take(LANGUAGE_PACK_LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| LanguagePackError::Io(error.to_string()))?;
+    validate_language_pack(&bytes, reference)
+}
+
+pub fn languages_dir() -> PathBuf {
+    gtk::glib::user_data_dir()
+        .join("ar4ycommander")
+        .join("languages")
+}
+
+fn reference_translations() -> Result<&'static HashMap<String, String>, LanguagePackError> {
+    translations()
+        .map(|file| &file.en)
+        .ok_or_else(|| LanguagePackError::InvalidJson("встроенные переводы недоступны".into()))
+}
+
+fn install_language_pack_into(
+    source: &Path,
+    directory: &Path,
+    reference: &HashMap<String, String>,
+) -> Result<LanguagePack, LanguagePackError> {
+    let file = File::open(source).map_err(|error| LanguagePackError::Io(error.to_string()))?;
+    let mut bytes = Vec::new();
+    file.take(LANGUAGE_PACK_LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| LanguagePackError::Io(error.to_string()))?;
+    let pack = validate_language_pack(&bytes, reference)?;
+    fs::create_dir_all(directory).map_err(|error| LanguagePackError::Io(error.to_string()))?;
+    let target = directory.join(format!("{}.json", pack.code));
+    let mut temporary = tempfile::NamedTempFile::new_in(directory)
+        .map_err(|error| LanguagePackError::Io(error.to_string()))?;
+    temporary
+        .write_all(&bytes)
+        .and_then(|()| temporary.as_file().sync_all())
+        .map_err(|error| LanguagePackError::Io(error.to_string()))?;
+    temporary
+        .persist(&target)
+        .map_err(|error| LanguagePackError::Io(error.error.to_string()))?;
+    Ok(pack)
+}
+
+fn language_packs_from_dir(
+    directory: &Path,
+    reference: &HashMap<String, String>,
+) -> Vec<LanguagePack> {
+    let Ok(entries) = fs::read_dir(directory) else {
+        return Vec::new();
+    };
+    let mut paths = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "json")
+        })
+        .collect::<Vec<_>>();
+    paths.sort();
+    let mut seen = HashSet::new();
+    let mut packs = Vec::new();
+    for path in paths {
+        let Ok(pack) = read_language_pack(&path, reference) else {
+            continue;
+        };
+        if seen.insert(pack.code.clone()) {
+            packs.push(pack);
+        }
+    }
+    packs
 }
 
 fn language_from_locale(value: &str) -> Option<Language> {
@@ -131,7 +462,16 @@ pub fn system_language() -> Language {
     )
 }
 
-static CURRENT_LANGUAGE: AtomicU8 = AtomicU8::new(0);
+static CURRENT_LANGUAGE: OnceLock<RwLock<String>> = OnceLock::new();
+static EXTERNAL_LANGUAGES: OnceLock<RwLock<HashMap<String, ExternalLanguage>>> = OnceLock::new();
+
+fn current_language() -> &'static RwLock<String> {
+    CURRENT_LANGUAGE.get_or_init(|| RwLock::new(Language::Russian.code().to_owned()))
+}
+
+fn external_languages() -> &'static RwLock<HashMap<String, ExternalLanguage>> {
+    EXTERNAL_LANGUAGES.get_or_init(|| RwLock::new(HashMap::new()))
+}
 
 #[derive(Deserialize)]
 struct TranslationFile {
@@ -162,20 +502,125 @@ fn translations() -> Option<&'static TranslationFile> {
         .as_ref()
 }
 
-pub fn language() -> Language {
-    Language::from_index(CURRENT_LANGUAGE.load(Ordering::Relaxed))
+pub fn set_language(language: Language) {
+    if let Ok(mut current) = current_language().write() {
+        *current = language.code().to_owned();
+    }
 }
 
-pub fn set_language(language: Language) {
-    CURRENT_LANGUAGE.store(language.index(), Ordering::Relaxed);
+pub fn current_language_code() -> String {
+    current_language()
+        .read()
+        .map(|code| code.clone())
+        .unwrap_or_else(|_| Language::Russian.code().to_owned())
+}
+
+pub fn set_language_code(code: &str) -> bool {
+    let code = code.trim().to_ascii_lowercase();
+    let builtin = Language::from_code(&code).is_some();
+    let external = !builtin
+        && external_languages()
+            .read()
+            .is_ok_and(|languages| languages.contains_key(&code));
+    if !builtin && !external {
+        return false;
+    }
+    current_language()
+        .write()
+        .map(|mut current| *current = code)
+        .is_ok()
+}
+
+fn leak_language_pack(pack: LanguagePack) -> (String, ExternalLanguage) {
+    let translations = pack
+        .translations
+        .into_iter()
+        .map(|(key, value)| (key, Box::leak(value.into_boxed_str()) as &'static str))
+        .collect();
+    (
+        pack.code,
+        ExternalLanguage {
+            name: pack.name,
+            translations,
+        },
+    )
+}
+
+pub fn reload_external_languages() {
+    let Ok(reference) = reference_translations() else {
+        return;
+    };
+    let mut loaded = HashMap::new();
+    for pack in language_packs_from_dir(&languages_dir(), reference) {
+        let (code, language) = leak_language_pack(pack);
+        loaded.insert(code, language);
+    }
+    if let Ok(mut languages) = external_languages().write() {
+        *languages = loaded;
+    }
+}
+
+pub fn available_languages() -> Vec<LanguageInfo> {
+    let mut languages = Language::ALL
+        .iter()
+        .map(|language| LanguageInfo {
+            code: language.code().to_owned(),
+            name: language.native_name().to_owned(),
+            builtin: true,
+        })
+        .collect::<Vec<_>>();
+    if let Ok(external) = external_languages().read() {
+        let mut names = external
+            .iter()
+            .map(|(code, language)| LanguageInfo {
+                code: code.clone(),
+                name: language.name.clone(),
+                builtin: false,
+            })
+            .collect::<Vec<_>>();
+        names.sort_by(|left, right| {
+            left.name
+                .to_lowercase()
+                .cmp(&right.name.to_lowercase())
+                .then_with(|| left.code.cmp(&right.code))
+        });
+        languages.extend(names);
+    }
+    languages
+}
+
+pub fn install_language_pack(path: &Path) -> Result<LanguageInfo, LanguagePackError> {
+    let reference = reference_translations()?;
+    let pack = install_language_pack_into(path, &languages_dir(), reference)?;
+    let info = LanguageInfo {
+        code: pack.code.clone(),
+        name: pack.name.clone(),
+        builtin: false,
+    };
+    let (code, language) = leak_language_pack(pack);
+    if let Ok(mut languages) = external_languages().write() {
+        languages.insert(code, language);
+    }
+    Ok(info)
 }
 
 pub fn translate(text: &'static str) -> &'static str {
-    let language = language();
-    translations()
-        .and_then(|file| file.for_language(language))
-        .and_then(|table| table.get(text))
-        .map_or(text, String::as_str)
+    let code = current_language_code();
+    if let Some(language) = Language::from_code(&code) {
+        return translations()
+            .and_then(|file| file.for_language(language))
+            .and_then(|table| table.get(text))
+            .map_or(text, String::as_str);
+    }
+    external_languages()
+        .read()
+        .ok()
+        .and_then(|languages| {
+            languages
+                .get(&code)
+                .and_then(|language| language.translations.get(text).copied())
+        })
+        .unwrap_or(text)
 }
 
 #[macro_export]
@@ -275,30 +720,6 @@ mod tests {
             language_from_env_values(None, Some("C.UTF-8"), None, Some("POSIX")),
             Language::Russian
         );
-    }
-
-    fn placeholder_signature(text: &str) -> Vec<&str> {
-        let mut result = Vec::new();
-        let bytes = text.as_bytes();
-        let mut index = 0;
-        while index < bytes.len() {
-            if bytes[index] != b'{' {
-                index += 1;
-                continue;
-            }
-            if bytes.get(index + 1) == Some(&b'{') {
-                index += 2;
-                continue;
-            }
-            if let Some(offset) = bytes[index + 1..].iter().position(|byte| *byte == b'}') {
-                let end = index + 1 + offset;
-                result.push(&text[index + 1..end]);
-                index = end + 1;
-            } else {
-                break;
-            }
-        }
-        result
     }
 
     #[test]
@@ -497,5 +918,162 @@ mod tests {
             unexpected_dynamic.join("\n")
         );
         assert!(file.en.contains_key("Миниатюры изображений"));
+    }
+
+    fn valid_language_pack(code: &str) -> serde_json::Value {
+        let reference = reference_translations().expect("embedded English translations");
+        serde_json::json!({
+            "code": code,
+            "name": "Polski",
+            "translations": reference,
+        })
+    }
+
+    fn pack_bytes(pack: &serde_json::Value) -> Vec<u8> {
+        serde_json::to_vec(pack).expect("serialize test language pack")
+    }
+
+    #[test]
+    fn a_complete_language_pack_is_loaded_for_every_embedded_key() {
+        let reference = reference_translations().unwrap();
+        let pack = validate_language_pack(&pack_bytes(&valid_language_pack("PL")), reference)
+            .expect("valid language pack");
+        assert_eq!(pack.code, "pl");
+        assert_eq!(pack.name, "Polski");
+        assert_eq!(pack.translations.len(), reference.len());
+        assert_eq!(pack.translations["Объектов: {}"], reference["Объектов: {}"]);
+    }
+
+    #[test]
+    fn malformed_json_and_non_utf8_packs_are_rejected() {
+        let reference = reference_translations().unwrap();
+        assert!(matches!(
+            validate_language_pack(b"{", reference),
+            Err(LanguagePackError::InvalidJson(_))
+        ));
+        assert_eq!(
+            validate_language_pack(&[0xff, 0xfe], reference),
+            Err(LanguagePackError::InvalidUtf8)
+        );
+    }
+
+    #[test]
+    fn incomplete_or_extended_pack_key_sets_are_rejected() {
+        let reference = reference_translations().unwrap();
+        let mut incomplete = valid_language_pack("pl");
+        incomplete["translations"]
+            .as_object_mut()
+            .unwrap()
+            .remove("Объектов: {}");
+        assert_eq!(
+            validate_language_pack(&pack_bytes(&incomplete), reference),
+            Err(LanguagePackError::MissingKeys(1))
+        );
+
+        let mut extended = valid_language_pack("pl");
+        extended["translations"]
+            .as_object_mut()
+            .unwrap()
+            .insert("Лишняя строка".into(), "Dodatkowy tekst".into());
+        assert_eq!(
+            validate_language_pack(&pack_bytes(&extended), reference),
+            Err(LanguagePackError::ExtraKeys(1))
+        );
+    }
+
+    #[test]
+    fn duplicate_translation_keys_are_rejected_before_json_can_overwrite_them() {
+        let reference = reference_translations().unwrap();
+        let duplicate = r#"{
+            "code": "pl",
+            "name": "Polski",
+            "translations": {
+                "Объектов: {}": "Obiekty: {}",
+                "Объектов: {}": "Inne obiekty: {}"
+            }
+        }"#;
+        let error = validate_language_pack(duplicate.as_bytes(), reference).unwrap_err();
+        assert!(
+            matches!(&error, LanguagePackError::InvalidJson(message) if message.contains("повторяющийся")),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn empty_translations_and_changed_placeholders_are_rejected() {
+        let reference = reference_translations().unwrap();
+        let mut empty = valid_language_pack("pl");
+        empty["translations"]["Объектов: {}"] = serde_json::Value::String("   ".into());
+        assert_eq!(
+            validate_language_pack(&pack_bytes(&empty), reference),
+            Err(LanguagePackError::EmptyTranslation("Объектов: {}".into()))
+        );
+
+        let mut broken_placeholder = valid_language_pack("pl");
+        broken_placeholder["translations"]["Объектов: {}"] =
+            serde_json::Value::String("Obiekty".into());
+        assert_eq!(
+            validate_language_pack(&pack_bytes(&broken_placeholder), reference),
+            Err(LanguagePackError::PlaceholderMismatch(
+                "Объектов: {}".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn unsafe_codes_and_builtin_overrides_are_rejected() {
+        let reference = reference_translations().unwrap();
+        for code in ["../pl", "pl/evil", "p\0l", "a", ""] {
+            assert_eq!(
+                validate_language_pack(&pack_bytes(&valid_language_pack(code)), reference),
+                Err(LanguagePackError::InvalidCode),
+                "{code:?}"
+            );
+        }
+        for code in ["ru", "en", "de", "es", "fr", "uk"] {
+            assert_eq!(
+                validate_language_pack(&pack_bytes(&valid_language_pack(code)), reference),
+                Err(LanguagePackError::ReservedCode(code.into())),
+                "{code}"
+            );
+        }
+    }
+
+    #[test]
+    fn oversized_pack_is_rejected_before_writing_an_installed_file() {
+        let reference = reference_translations().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("huge.json");
+        let destination = root.path().join("languages");
+        fs::write(&source, vec![b' '; LANGUAGE_PACK_LIMIT as usize + 1]).unwrap();
+        assert_eq!(
+            install_language_pack_into(&source, &destination, reference),
+            Err(LanguagePackError::TooLarge)
+        );
+        assert!(!destination.exists());
+    }
+
+    #[test]
+    fn installing_a_pack_writes_a_safe_file_and_broken_siblings_are_ignored() {
+        let reference = reference_translations().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("upload.data");
+        let destination = root.path().join("languages");
+        fs::write(&source, pack_bytes(&valid_language_pack("pl"))).unwrap();
+        let installed = install_language_pack_into(&source, &destination, reference).unwrap();
+        assert_eq!(installed.code, "pl");
+        assert!(destination.join("pl.json").is_file());
+        assert!(!destination.join("upload.data").exists());
+
+        fs::write(destination.join("broken.json"), b"{not json").unwrap();
+        fs::write(
+            destination.join("override.json"),
+            pack_bytes(&valid_language_pack("en")),
+        )
+        .unwrap();
+        let loaded = language_packs_from_dir(&destination, reference);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].code, "pl");
+        assert_eq!(loaded[0].name, "Polski");
     }
 }

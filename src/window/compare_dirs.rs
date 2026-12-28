@@ -1,4 +1,7 @@
-use std::{collections::BTreeMap, ffi::OsString};
+use std::{
+    collections::{BTreeMap, HashMap},
+    ffi::OsString,
+};
 
 use super::*;
 
