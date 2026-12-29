@@ -17,6 +17,12 @@
   <launchable type="desktop-id">com.ar4y.Ar4yCommander.desktop</launchable>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.3.6" date="2026-12-29">
+      <description>
+        <p>Pack TAR.GZ archives with libarchive and apply shared safety checks to ZIP and TAR.GZ: reject symlinks, duplicate roots and archives created inside the source, enforce size limits, and handle Unicode and non-UTF-8 names safely. Fix the Synology KeePass flow so validation errors wait for confirmation, database selection is always available, and the chosen database and keyfile are saved immediately.</p>
+        <p xml:lang="ru">Упаковывайте архивы TAR.GZ через libarchive и используйте общие защитные проверки ZIP и TAR.GZ: запрет символических ссылок, дублирующихся корней и архива внутри исходной папки, ограничения размера и безопасная обработка Unicode и не-UTF-8 имён. Исправлен сценарий KeePass при подключении Synology: ошибки ждут подтверждения, выбор базы доступен всегда, а выбранные база и keyfile сразу сохраняются.</p>
+      </description>
+    </release>
     <release version="0.3.5" date="2026-12-28">
       <description>
         <p>Fix the release GUI check for rename undo so the complete DEB validation flow can run to completion.</p>

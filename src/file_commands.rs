@@ -275,7 +275,7 @@ fn run(command: &mut Command, program: &str, allow_one: bool) -> io::Result<bool
 
 use std::os::unix::ffi::OsStrExt;
 
-pub fn pack(parent: &Path, selected: &[Selected], target: &Path) -> io::Result<String> {
+pub fn pack(_parent: &Path, selected: &[Selected], target: &Path) -> io::Result<String> {
     if target
         .extension()
         .is_some_and(|suffix| suffix.as_bytes().eq_ignore_ascii_case(b"zip"))
@@ -283,38 +283,15 @@ pub fn pack(parent: &Path, selected: &[Selected], target: &Path) -> io::Result<S
         crate::archive::pack_zip(selected, target)?;
         return Ok(crate::tr!("ZIP-архив создан.").into());
     }
-    if !target.as_os_str().as_bytes().ends_with(b".tar.gz") {
+    let bytes = target.as_os_str().as_bytes();
+    if bytes.len() < b".tar.gz".len()
+        || !bytes[bytes.len() - b".tar.gz".len()..].eq_ignore_ascii_case(b".tar.gz")
+    {
         return Err(invalid(crate::tr!(
             "Имя архива должно заканчиваться на .tar.gz или .zip."
         )));
     }
-    let dest = target
-        .parent()
-        .ok_or_else(|| invalid(crate::tr!("Укажите папку назначения.")))?;
-    let canonical_dest = dest.canonicalize()?;
-    for (path, _) in selected {
-        if fs::symlink_metadata(path)?.is_dir() && canonical_dest.starts_with(path) {
-            return Err(invalid(crate::tr!(
-                "Нельзя создать архив внутри выбранной папки."
-            )));
-        }
-    }
-    let stage = private_dir(dest)?;
-    let archive = stage.path().join("archive");
-    run(
-        Command::new("tar")
-            .env_remove("TAR_OPTIONS")
-            .args(["-czf"])
-            .arg(&archive)
-            .arg("-C")
-            .arg(parent)
-            .arg("--")
-            .args(selected.iter().map(|(path, _)| filename(path)))
-            .stdout(Stdio::null()),
-        "tar",
-        false,
-    )?;
-    files::publish(&archive, target)?;
+    crate::archive::pack_tar_gz(selected, target)?;
     Ok(crate::tr!("Архив создан.").into())
 }
 

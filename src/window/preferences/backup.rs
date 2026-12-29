@@ -159,11 +159,13 @@ async fn export(window: &gtk::ApplicationWindow, weak: &Weak<Commander>) {
                 );
             }
         };
+        let path = access.path;
+        let access = access.access;
         let Some(passphrase) = ask_passphrase(window, true).await else {
             return;
         };
         let result = gio::spawn_blocking(move || {
-            let bytes = EncryptedBackup::seal_vault(&data, &source, &access, &passphrase)?;
+            let bytes = EncryptedBackup::seal_vault(&data, &path, &access, &passphrase)?;
             SettingsBackup::write(&path, &bytes)
         })
         .await

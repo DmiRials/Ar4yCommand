@@ -74,6 +74,11 @@ struct Session {
     access: DatabaseAccess,
 }
 
+pub(super) struct UnlockedDatabase {
+    pub(super) path: PathBuf,
+    pub(super) access: DatabaseAccess,
+}
+
 impl Manager {
     pub(super) fn forget_master(&self) {
         self.session.borrow_mut().take();
@@ -101,18 +106,21 @@ impl Manager {
             if let Some(path) = settings.keepass_database() {
                 let keyfile = settings.keepass_keyfile();
                 match self
-                    .keepass_lookup(window, path, keyfile.as_deref(), address)
+                    .keepass_lookup(settings, window, path, keyfile.as_deref(), address)
                     .await
                 {
                     Ok(Some(credential)) => return Some(credential),
                     Ok(None) => {}
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => return None,
-                    Err(error) => warning(
-                        window,
-                        crate::tr!("KeePass недоступен"),
-                        crate::tr!("Не удалось получить пароль из выбранной базы."),
-                        &error.to_string(),
-                    ),
+                    Err(error) => {
+                        warning(
+                            window,
+                            crate::tr!("KeePass недоступен"),
+                            crate::tr!("Не удалось получить пароль из выбранной базы."),
+                            &error.to_string(),
+                        )
+                        .await;
+                    }
                 }
             }
         }
@@ -157,10 +165,10 @@ impl Manager {
                         }
                     };
                     let (path, access) = if provider == 2 || (provider == 0 && path.try_exists()?) {
-                        let Some(access) = self.ensure_access(window, &path, None).await? else {
+                        let Some(database) = self.ensure_access(window, &path, None).await? else {
                             return Ok(());
                         };
-                        (path, access)
+                        (database.path, database.access)
                     } else {
                         let Some(created) = self.create(window, &path).await? else {
                             return Ok(());
@@ -186,8 +194,10 @@ impl Manager {
             if let Some(path) = settings.keepass_database() {
                 let keyfile = settings.keepass_keyfile();
                 match self.ensure_access(window, &path, keyfile.as_deref()).await {
-                    Ok(Some(access)) => {
-                        let path_for_save = path.clone();
+                    Ok(Some(database)) => {
+                        persist_database_selection(settings, &database)?;
+                        let path_for_save = database.path;
+                        let access = database.access;
                         let address_for_save = address.clone();
                         let credential_for_save = credential.clone();
                         let saved = gio::spawn_blocking(move || {
@@ -229,7 +239,8 @@ impl Manager {
                 crate::tr!("Пароль сохранён в системном хранилище"),
                 crate::tr!("KeePass не использован. Пароль сохранён через Secret Service."),
                 &problem,
-            );
+            )
+            .await;
         }
         Ok(())
     }
@@ -270,10 +281,12 @@ impl Manager {
             io::Error::other(crate::tr!("Выберите существующую базу KeePass .kdbx."))
         })?;
         let keyfile = settings.keepass_keyfile();
-        self.ensure_access(window, &path, keyfile.as_deref())
+        let database = self
+            .ensure_access(window, &path, keyfile.as_deref())
             .await?
-            .map(drop)
-            .ok_or_else(|| io::Error::other(crate::tr!("Доступ к KeePass не подтверждён.")))
+            .ok_or_else(|| io::Error::other(crate::tr!("Доступ к KeePass не подтверждён.")))?;
+        persist_database_selection(settings, &database)?;
+        Ok(())
     }
 
     pub(super) async fn mount(
@@ -378,7 +391,8 @@ impl Manager {
                             crate::tr!("Пароль не сохранён"),
                             crate::tr!("Подключение установлено. Проверьте настройки хранилища."),
                             &error.to_string(),
-                        );
+                        )
+                        .await;
                     }
                 }
             }
@@ -388,6 +402,7 @@ impl Manager {
 
     async fn keepass_lookup(
         self: &Rc<Self>,
+        settings: &Settings,
         window: &gtk::ApplicationWindow,
         path: std::path::PathBuf,
         keyfile: Option<&Path>,
@@ -395,10 +410,12 @@ impl Manager {
     ) -> io::Result<Option<NetworkCredential>> {
         for attempt in 0..2 {
             let cached = self.cached_access(&path, keyfile).is_some();
-            let Some(access) = self.ensure_access(window, &path, keyfile).await? else {
+            let Some(database) = self.ensure_access(window, &path, keyfile).await? else {
                 return Ok(None);
             };
-            let path_for_read = path.clone();
+            persist_database_selection(settings, &database)?;
+            let path_for_read = database.path;
+            let access = database.access;
             let address_for_read = address.clone();
             let result = gio::spawn_blocking(move || {
                 network_keepass::lookup_accounts(&path_for_read, &access, &address_for_read)
@@ -481,15 +498,20 @@ impl Manager {
         window: &gtk::ApplicationWindow,
         path: &std::path::Path,
         keyfile: Option<&Path>,
-    ) -> io::Result<Option<DatabaseAccess>> {
+    ) -> io::Result<Option<UnlockedDatabase>> {
         if let Some(access) = self.cached_access(path, keyfile) {
-            return Ok(Some(access));
+            return Ok(Some(UnlockedDatabase {
+                path: path.to_path_buf(),
+                access,
+            }));
         }
         for _ in 0..3 {
-            let Some((_, access)) = ask_keepass_access(window, path, false, keyfile).await? else {
+            let Some((selected_path, access)) =
+                ask_keepass_access(window, path, false, keyfile).await?
+            else {
                 return Ok(None);
             };
-            let path_for_validate = path.to_path_buf();
+            let path_for_validate = selected_path.clone();
             let attempt = access.clone();
             let valid = gio::spawn_blocking(move || {
                 network_keepass::validate_database(&path_for_validate, &attempt)
@@ -501,8 +523,11 @@ impl Manager {
                 )))
             });
             if valid.is_ok() {
-                self.remember(path, &access);
-                return Ok(Some(access));
+                self.remember(&selected_path, &access);
+                return Ok(Some(UnlockedDatabase {
+                    path: selected_path,
+                    access,
+                }));
             }
             warning(
                 window,
@@ -511,10 +536,24 @@ impl Manager {
                     "Проверьте мастер-пароль, keyfile и формат базы KDBX4. Попробуйте ещё раз."
                 ),
                 &valid.unwrap_err().to_string(),
-            );
+            )
+            .await;
         }
         Err(io::Error::other(crate::tr!("KeePass не разблокирован.")))
     }
+}
+
+fn persist_database_selection(settings: &Settings, database: &UnlockedDatabase) -> io::Result<()> {
+    let changed = settings.keepass_database().as_deref() != Some(database.path.as_path())
+        || settings.keepass_keyfile().as_deref() != database.access.keyfile()
+        || !settings.keepass_enabled();
+    if !changed {
+        return Ok(());
+    }
+    settings.set_keepass_database(Some(&database.path));
+    settings.set_keepass_keyfile(database.access.keyfile());
+    settings.set_keepass_enabled(true);
+    settings.save()
 }
 
 fn connect_password_prompt(
@@ -641,26 +680,24 @@ pub(super) async fn ask_keepass_access(
         .build();
     let database_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     database_row.append(&detail);
-    if creating {
-        let choose_database = gtk::Button::with_label(crate::tr!("Выбрать базу…"));
-        let choose_window = window.clone();
-        let choose_detail = detail.clone();
-        let choose_path = database_path.clone();
-        choose_database.connect_clicked(move |_| {
-            let window = choose_window.clone();
-            let detail = choose_detail.clone();
-            let database_path = choose_path.clone();
-            glib::spawn_future_local(async move {
-                if let Some(path) =
-                    super::network_favorites::choose_keepass_database(&window, true).await
-                {
-                    detail.set_text(&crate::trf!("База: {}", path.to_string_lossy()));
-                    *database_path.borrow_mut() = path;
-                }
-            });
+    let choose_database = gtk::Button::with_label(crate::tr!("Выбрать базу…"));
+    let choose_window = window.clone();
+    let choose_detail = detail.clone();
+    let choose_path = database_path.clone();
+    choose_database.connect_clicked(move |_| {
+        let window = choose_window.clone();
+        let detail = choose_detail.clone();
+        let database_path = choose_path.clone();
+        glib::spawn_future_local(async move {
+            if let Some(path) =
+                super::network_favorites::choose_keepass_database(&window, creating).await
+            {
+                detail.set_text(&crate::trf!("База: {}", path.to_string_lossy()));
+                *database_path.borrow_mut() = path;
+            }
         });
-        database_row.append(&choose_database);
-    }
+    });
+    database_row.append(&choose_database);
     let password = gtk::PasswordEntry::builder()
         .placeholder_text(crate::tr!(
             "Мастер-пароль (можно оставить пустым при keyfile)"
@@ -849,7 +886,8 @@ async fn ask_network_credential(
                 crate::tr!("Проверьте пароль"),
                 crate::tr!("Пароль не должен быть пустым и не может превышать 4096 байтов."),
                 "",
-            );
+            )
+            .await;
             password.grab_focus();
             continue;
         }
@@ -864,7 +902,7 @@ async fn ask_network_credential(
     }
 }
 
-fn warning(window: &gtk::ApplicationWindow, title: &str, text: &str, detail: &str) {
+async fn warning(window: &gtk::ApplicationWindow, title: &str, text: &str, detail: &str) {
     let dialog = gtk::MessageDialog::builder()
         .title(title)
         .transient_for(window)
@@ -874,8 +912,8 @@ fn warning(window: &gtk::ApplicationWindow, title: &str, text: &str, detail: &st
         .message_type(gtk::MessageType::Warning)
         .build();
     dialog.add_button(crate::tr!("Готово"), gtk::ResponseType::Close);
-    dialog.connect_response(|dialog, _| dialog.close());
-    dialog.present();
+    dialog.run_future().await;
+    dialog.close();
 }
 
 #[cfg(test)]

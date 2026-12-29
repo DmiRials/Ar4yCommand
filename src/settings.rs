@@ -419,6 +419,7 @@ impl Settings {
         self.data
             .has_key(KEEPASS_GROUP, KEEPASS_ENABLED_KEY)
             .unwrap_or(false)
+            && (!self.keepass_enabled() || self.keepass_database().is_some())
     }
 
     pub fn keepass_enabled(&self) -> bool {
@@ -1096,5 +1097,31 @@ mod plugin_security_tests {
                 .iter()
                 .all(|key| key.len() == 64 && key.bytes().all(|byte| byte.is_ascii_hexdigit()))
         );
+    }
+}
+
+#[cfg(test)]
+mod password_store_tests {
+    use super::Settings;
+
+    #[test]
+    fn incomplete_keepass_selection_is_not_treated_as_chosen() {
+        let fresh = Settings::from_serialized("");
+        assert!(!fresh.password_store_chosen());
+
+        let missing_database = Settings::from_serialized("[KeePass]\nenabled=true\n");
+        assert!(!missing_database.password_store_chosen());
+
+        let invalid_database =
+            Settings::from_serialized("[KeePass]\nenabled=true\ndatabase=relative.kdbx\n");
+        assert!(!invalid_database.password_store_chosen());
+
+        let configured = Settings::from_serialized(
+            "[KeePass]\nenabled=true\ndatabase=/home/test/passwords.kdbx\n",
+        );
+        assert!(configured.password_store_chosen());
+
+        let system_store = Settings::from_serialized("[KeePass]\nenabled=false\n");
+        assert!(system_store.password_store_chosen());
     }
 }

@@ -15,9 +15,9 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 type Handle = *mut c_void;
 
 macro_rules! api {
-    ($($name:ident($($arg:ty),*) -> $ret:ty;)*) => {
+    ($($(#[$meta:meta])* $name:ident($($arg:ty),*) -> $ret:ty;)*) => {
         pub(super) struct Library {
-            $($name: unsafe extern "C" fn($($arg),*) -> $ret,)*
+            $( $(#[$meta])* $name: unsafe extern "C" fn($($arg),*) -> $ret, )*
             _library: libloading::Library,
         }
 
@@ -32,8 +32,8 @@ macro_rules! api {
                 Ok(Self {
                     // SAFETY: declarations use libarchive's stable C ABI. Keep the library
                     // alive for the lifetime of every copied function pointer.
-                    $($name: *unsafe { lib.get(concat!(stringify!($name), "\0").as_bytes()) }
-                        .map_err(error)?,)*
+                    $( $(#[$meta])* $name: *unsafe { lib.get(concat!(stringify!($name), "\0").as_bytes()) }
+                        .map_err(error)?, )*
                     _library: lib,
                 })
             }
@@ -65,13 +65,18 @@ api! {
     archive_entry_size(Handle) -> i64;
     archive_entry_new() -> Handle;
     archive_entry_free(Handle) -> ();
+    archive_entry_set_pathname(Handle, *const c_char) -> ();
     archive_entry_set_pathname_utf8(Handle, *const c_char) -> ();
     archive_entry_set_filetype(Handle, u32) -> ();
     archive_entry_set_perm(Handle, u32) -> ();
     archive_entry_set_size(Handle, i64) -> ();
+    #[cfg(test)]
+    archive_entry_set_symlink(Handle, *const c_char) -> ();
     archive_write_new() -> Handle;
+    archive_write_set_format_gnutar(Handle) -> c_int;
     archive_write_set_format_zip(Handle) -> c_int;
     archive_write_zip_set_compression_deflate(Handle) -> c_int;
+    archive_write_add_filter_gzip(Handle) -> c_int;
     archive_write_open_fd(Handle, c_int) -> c_int;
     archive_write_header(Handle, Handle) -> c_int;
     archive_write_data(Handle, *const c_void, usize) -> isize;
@@ -230,34 +235,58 @@ impl Drop for Reader<'_> {
     }
 }
 
-pub(super) struct Zip<'a> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Format {
+    Zip,
+    TarGz,
+}
+
+pub(super) struct Writer<'a> {
     api: &'a Library,
     handle: NonNull<c_void>,
     file: &'a File,
+    format: Format,
 }
 
-impl<'a> Zip<'a> {
-    pub fn open(api: &'a Library, file: &'a File) -> io::Result<Self> {
+impl<'a> Writer<'a> {
+    pub fn open(api: &'a Library, file: &'a File, format: Format) -> io::Result<Self> {
         // SAFETY: a fresh write handle, kept alive alongside its borrowed descriptor.
         unsafe {
             let handle =
                 NonNull::new((api.archive_write_new)()).ok_or(io::ErrorKind::OutOfMemory)?;
-            let writer = Self { api, handle, file };
+            let writer = Self {
+                api,
+                handle,
+                file,
+                format,
+            };
             let h = handle.as_ptr();
-            api.check(h, (api.archive_write_set_format_zip)(h))?;
-            api.check(h, (api.archive_write_zip_set_compression_deflate)(h))?;
+            match format {
+                Format::Zip => {
+                    api.check(h, (api.archive_write_set_format_zip)(h))?;
+                    api.check(h, (api.archive_write_zip_set_compression_deflate)(h))?;
+                }
+                Format::TarGz => {
+                    api.check(h, (api.archive_write_set_format_gnutar)(h))?;
+                    api.check(h, (api.archive_write_add_filter_gzip)(h))?;
+                }
+            }
             api.check(h, (api.archive_write_open_fd)(h, writer.file.as_raw_fd()))?;
             Ok(writer)
         }
     }
 
     pub fn entry(&mut self, name: &std::path::Path, size: Option<u64>) -> io::Result<()> {
-        let name = CString::new(name.to_str().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                crate::tr!("Для ZIP нужны имена в UTF-8."),
-            )
-        })?)?;
+        let name = match self.format {
+            Format::Zip => CString::new(name.to_str().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    crate::tr!("Для ZIP нужны имена в UTF-8."),
+                )
+            })?)?,
+            // TAR has a byte-oriented pathname format and can preserve Unix names.
+            Format::TarGz => CString::new(name.as_os_str().as_bytes())?,
+        };
         let length = i64::try_from(size.unwrap_or(0)).map_err(|_| io::ErrorKind::InvalidInput)?;
         // SAFETY: the entry is new, libarchive copies the pathname, and write_header
         // does not take ownership of the entry.
@@ -267,7 +296,10 @@ impl<'a> Zip<'a> {
             let e = NonNull::new((api.archive_entry_new)())
                 .ok_or(io::ErrorKind::OutOfMemory)?
                 .as_ptr();
-            (api.archive_entry_set_pathname_utf8)(e, name.as_ptr());
+            match self.format {
+                Format::Zip => (api.archive_entry_set_pathname_utf8)(e, name.as_ptr()),
+                Format::TarGz => (api.archive_entry_set_pathname)(e, name.as_ptr()),
+            }
             let (kind, perm) = if size.is_some() {
                 (REGULAR, 0o600)
             } else {
@@ -276,6 +308,28 @@ impl<'a> Zip<'a> {
             (api.archive_entry_set_filetype)(e, kind);
             (api.archive_entry_set_perm)(e, perm);
             (api.archive_entry_set_size)(e, length);
+            let code = (api.archive_write_header)(h, e);
+            (api.archive_entry_free)(e);
+            api.check(h, code)
+        }
+    }
+
+    #[cfg(test)]
+    pub fn symlink_entry(&mut self, name: &std::path::Path, target: &str) -> io::Result<()> {
+        let name = CString::new(name.as_os_str().as_bytes())?;
+        let target = CString::new(target)?;
+        // SAFETY: the entry is new and libarchive copies both pathname and target.
+        unsafe {
+            let api = self.api;
+            let h = self.handle.as_ptr();
+            let e = NonNull::new((api.archive_entry_new)())
+                .ok_or(io::ErrorKind::OutOfMemory)?
+                .as_ptr();
+            (api.archive_entry_set_pathname)(e, name.as_ptr());
+            (api.archive_entry_set_filetype)(e, 0o120000);
+            (api.archive_entry_set_perm)(e, 0o777);
+            (api.archive_entry_set_size)(e, 0);
+            (api.archive_entry_set_symlink)(e, target.as_ptr());
             let code = (api.archive_write_header)(h, e);
             (api.archive_entry_free)(e);
             api.check(h, code)
@@ -297,7 +351,7 @@ impl<'a> Zip<'a> {
     }
 }
 
-impl Write for Zip<'_> {
+impl Write for Writer<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let h = self.handle.as_ptr();
         // SAFETY: buf remains readable for the specified length until the call returns.
@@ -313,7 +367,7 @@ impl Write for Zip<'_> {
     }
 }
 
-impl Drop for Zip<'_> {
+impl Drop for Writer<'_> {
     fn drop(&mut self) {
         // SAFETY: uniquely owned handle; file and library outlive the call.
         unsafe { (self.api.archive_write_free)(self.handle.as_ptr()) };

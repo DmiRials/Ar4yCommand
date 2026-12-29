@@ -20,7 +20,7 @@ use crate::{
     files::{self, DirectoryIdentity, FileIdentity},
     locations::{Entry, Kind as EntryKind, Listing, Location},
 };
-use native::{Header, Kind, Library, Reader, Zip};
+use native::{Format, Header, Kind, Library, Reader, Writer};
 
 const MAX_ENTRIES: usize = 50_000;
 const MAX_NAME_BYTES: usize = 32 * 1024 * 1024;
@@ -479,6 +479,14 @@ pub fn extract(path: &Path, identity: FileIdentity, target: &Path) -> io::Result
 }
 
 pub fn pack_zip(selected: &[Selected], target: &Path) -> io::Result<()> {
+    pack_native(selected, target, Format::Zip)
+}
+
+pub fn pack_tar_gz(selected: &[Selected], target: &Path) -> io::Result<()> {
+    pack_native(selected, target, Format::TarGz)
+}
+
+fn pack_native(selected: &[Selected], target: &Path, format: Format) -> io::Result<()> {
     let parent = target.parent().ok_or(io::ErrorKind::InvalidInput)?;
     let canonical = parent.canonicalize()?;
     let directory = DirectoryIdentity::from_path(parent)?;
@@ -492,12 +500,17 @@ pub fn pack_zip(selected: &[Selected], target: &Path) -> io::Result<()> {
     }
     let mut names = HashSet::new();
     let api = Library::open()?;
+    let prefix = match format {
+        Format::Zip => ".ar4y-zip-",
+        Format::TarGz => ".ar4y-tar-gz-",
+    };
     let stage = tempfile::Builder::new()
-        .prefix(".ar4y-zip-")
+        .prefix(prefix)
         .tempfile_in(parent)?;
     let metadata = stage.as_file().metadata()?;
-    let mut writer = Zip::open(&api, stage.as_file())?;
+    let mut writer = Writer::open(&api, stage.as_file(), format)?;
     let mut count = 0;
+    let mut expanded = 0;
     for (path, expected) in selected {
         let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
         if !names.insert(name) {
@@ -508,7 +521,7 @@ pub fn pack_zip(selected: &[Selected], target: &Path) -> io::Result<()> {
             OFlags::PATH | OFlags::DIRECTORY,
             Mode::empty(),
         )?;
-        add_zip(
+        add_entry(
             &mut writer,
             &fd,
             Path::new(name),
@@ -516,6 +529,7 @@ pub fn pack_zip(selected: &[Selected], target: &Path) -> io::Result<()> {
             Some(*expected),
             &mut vec![(metadata.dev(), metadata.ino())],
             &mut count,
+            &mut expanded,
         )?;
     }
     writer.close()?;
@@ -524,21 +538,21 @@ pub fn pack_zip(selected: &[Selected], target: &Path) -> io::Result<()> {
     files::publish_copy(stage.path(), target, files::publish)
 }
 
-fn add_zip(
-    zip: &mut Zip<'_>,
+#[allow(clippy::too_many_arguments)]
+fn add_entry(
+    writer: &mut Writer<'_>,
     parent: &impl std::os::fd::AsFd,
     name: &Path,
     path: &Path,
     expected: Option<FileIdentity>,
     ancestors: &mut Vec<(u64, u64)>,
     count: &mut usize,
+    expanded: &mut u64,
 ) -> io::Result<()> {
     safe_path(path)?;
     *count += 1;
     if *count > MAX_ENTRIES {
-        return Err(invalid(crate::tr!(
-            "Слишком много объектов для одного ZIP-архива."
-        )));
+        return Err(invalid(crate::tr!("В архиве слишком много объектов.")));
     }
     let stat = rx::statat(parent, name, rx::AtFlags::SYMLINK_NOFOLLOW)?;
     if !matches!(
@@ -546,7 +560,7 @@ fn add_zip(
         rx::FileType::RegularFile | rx::FileType::Directory
     ) {
         return Err(invalid(crate::tr!(
-            "В ZIP можно упаковать только обычные файлы и папки."
+            "В архив можно упаковать только обычные файлы и папки."
         )));
     }
     let fd = rx::openat(
@@ -568,8 +582,8 @@ fn add_zip(
         return Err(invalid(crate::tr!("Исходный объект изменился.")));
     }
     if metadata.is_dir() {
-        zip.entry(path, None)?;
-        zip.end_entry()?;
+        writer.entry(path, None)?;
+        writer.end_entry()?;
         ancestors.push(id);
         for entry in rx::Dir::read_from(&input)? {
             let entry = entry?;
@@ -578,20 +592,30 @@ fn add_zip(
                 continue;
             }
             let name = Path::new(OsStr::from_bytes(name));
-            add_zip(zip, &input, name, &path.join(name), None, ancestors, count)?;
+            add_entry(
+                writer,
+                &input,
+                name,
+                &path.join(name),
+                None,
+                ancestors,
+                count,
+                expanded,
+            )?;
         }
         ancestors.pop();
     } else if metadata.is_file() {
-        zip.entry(path, Some(metadata.len()))?;
-        transfer(
+        writer.entry(path, Some(metadata.len()))?;
+        let written = transfer(
             &mut input,
-            zip,
+            writer,
             Some(metadata.len()),
-            MAX_EXPANDED,
+            MAX_EXPANDED.saturating_sub(*expanded),
             &|| false,
             |_| (),
         )?;
-        zip.end_entry()?;
+        *expanded += written;
+        writer.end_entry()?;
     } else {
         return Err(invalid(crate::tr!("Тип исходного объекта изменился.")));
     }
@@ -601,6 +625,7 @@ fn add_zip(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::ffi::OsStringExt;
 
     #[test]
     fn zip_lists_folders_previews_and_extracts_without_replacing() -> io::Result<()> {
@@ -611,7 +636,9 @@ mod tests {
         let bundle = root.path().join("bundle.zip");
         let selection = [(source.clone(), FileIdentity::from_path(&source)?)];
         pack_zip(&selection, &bundle)?;
+        let original = fs::read(&bundle)?;
         assert!(pack_zip(&selection, &bundle).is_err());
+        assert_eq!(fs::read(&bundle)?, original);
         let identity = FileIdentity::from_path(&bundle)?;
         verify(&bundle, identity)?;
         let index = Index::open(bundle.clone(), identity)?;
@@ -633,23 +660,124 @@ mod tests {
     }
 
     #[test]
+    fn tar_gz_round_trips_nested_unicode_empty_and_multiple_roots() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let tree = root.path().join("дерево с пробелом");
+        fs::create_dir_all(tree.join("вложенная/пустая"))?;
+        fs::write(
+            tree.join("вложенная/файл.txt"),
+            "вложенные данные".as_bytes(),
+        )?;
+        let outside = root.path().join("внешний файл.txt");
+        fs::write(&outside, "второй корень".as_bytes())?;
+        let raw_name = std::ffi::OsString::from_vec(vec![b'b', 0xff, b'.', b't', b'x', b't']);
+        let raw = root.path().join(&raw_name);
+        fs::write(&raw, b"raw unix name")?;
+        let selection = [
+            (tree.clone(), FileIdentity::from_path(&tree)?),
+            (outside.clone(), FileIdentity::from_path(&outside)?),
+            (raw.clone(), FileIdentity::from_path(&raw)?),
+        ];
+        // Extension detection is case-insensitive, like ZIP.
+        let archive = root.path().join("АРХИВ.TAR.GZ");
+        crate::file_commands::pack(root.path(), &selection, &archive)?;
+        let identity = FileIdentity::from_path(&archive)?;
+        verify(&archive, identity)?;
+        let index = Index::open(archive.clone(), identity)?;
+        let listing = index.listing(PathBuf::new(), false)?;
+        assert_eq!(listing.entries.len(), 3);
+        assert_eq!(
+            index.preview(Path::new("дерево с пробелом/вложенная/файл.txt"), 64)?,
+            "вложенные данные".as_bytes()
+        );
+        assert_eq!(index.preview(Path::new(&raw_name), 64)?, b"raw unix name");
+        let target = root.path().join("extracted");
+        extract(&archive, identity, &target)?;
+        assert_eq!(
+            fs::read(target.join("дерево с пробелом/вложенная/файл.txt"))?,
+            "вложенные данные".as_bytes()
+        );
+        assert!(target.join("дерево с пробелом/вложенная/пустая").is_dir());
+        assert_eq!(
+            fs::read(target.join("внешний файл.txt"))?,
+            "второй корень".as_bytes()
+        );
+        assert_eq!(fs::read(target.join(&raw_name))?, b"raw unix name");
+        Ok(())
+    }
+
+    #[test]
+    fn packing_rejects_duplicate_roots_and_output_inside_source() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let first = root.path().join("first");
+        let second = root.path().join("second");
+        let tree = root.path().join("tree");
+        fs::create_dir_all(&first)?;
+        fs::create_dir_all(&second)?;
+        fs::create_dir_all(&tree)?;
+        fs::write(first.join("same"), b"first")?;
+        fs::write(second.join("same"), b"second")?;
+        fs::write(tree.join("file"), b"tree")?;
+
+        let duplicate = [
+            (
+                first.join("same"),
+                FileIdentity::from_path(&first.join("same"))?,
+            ),
+            (
+                second.join("same"),
+                FileIdentity::from_path(&second.join("same"))?,
+            ),
+        ];
+        let tree_selection = [(tree.clone(), FileIdentity::from_path(&tree)?)];
+        for (format, target) in [
+            (Format::Zip, root.path().join("duplicate.zip")),
+            (Format::TarGz, root.path().join("duplicate.tar.gz")),
+        ] {
+            let result = if format == Format::Zip {
+                pack_zip(&duplicate, &target)
+            } else {
+                pack_tar_gz(&duplicate, &target)
+            };
+            assert!(result.is_err());
+            assert!(!target.exists());
+
+            let inside = tree.join(if format == Format::Zip {
+                "inside.zip"
+            } else {
+                "inside.tar.gz"
+            });
+            let result = if format == Format::Zip {
+                pack_zip(&tree_selection, &inside)
+            } else {
+                pack_tar_gz(&tree_selection, &inside)
+            };
+            assert!(result.is_err());
+            assert!(!inside.exists());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn rejects_invalid_and_overlapping_archive_paths() -> io::Result<()> {
         let root = tempfile::tempdir()?;
         let api = Library::open()?;
-        for entries in [
-            vec!["../outside"],
-            vec!["a/name", "a/./name"],
-            vec!["file/child", "file"],
-        ] {
-            let fixture = tempfile::NamedTempFile::new_in(root.path())?;
-            let mut zip = Zip::open(&api, fixture.as_file())?;
-            for name in entries {
-                zip.entry(Path::new(name), Some(0))?;
-                zip.end_entry()?;
+        for format in [Format::Zip, Format::TarGz] {
+            for entries in [
+                vec!["../outside"],
+                vec!["a/name", "a/./name"],
+                vec!["file/child", "file"],
+            ] {
+                let fixture = tempfile::NamedTempFile::new_in(root.path())?;
+                let mut writer = Writer::open(&api, fixture.as_file(), format)?;
+                for name in entries {
+                    writer.entry(Path::new(name), Some(0))?;
+                    writer.end_entry()?;
+                }
+                writer.close()?;
+                let identity = FileIdentity::from_path(fixture.path())?;
+                assert!(Index::open(fixture.path().to_owned(), identity).is_err());
             }
-            zip.close()?;
-            let identity = FileIdentity::from_path(fixture.path())?;
-            assert!(Index::open(fixture.path().to_owned(), identity).is_err());
         }
         for path in ["/absolute", "C:local", r"nested\name", "nested/../outside"] {
             assert!(safe_path(Path::new(path)).is_err());
@@ -704,23 +832,51 @@ mod tests {
     }
 
     #[test]
-    fn a_link_in_an_archive_is_never_published() -> io::Result<()> {
+    fn packing_rejects_links_and_preserves_existing_targets() -> io::Result<()> {
         let root = tempfile::tempdir()?;
         let tree = root.path().join("tree");
-        fs::create_dir(&tree)?;
+        fs::create_dir_all(tree.join("nested"))?;
         fs::write(tree.join("file"), b"original")?;
-        std::os::unix::fs::symlink("file", tree.join("link"))?;
-        let bundle = root.path().join("tree.tar.gz");
+        std::os::unix::fs::symlink("../file", tree.join("nested/link"))?;
         let selection = [(tree.clone(), FileIdentity::from_path(&tree)?)];
-        crate::file_commands::pack(root.path(), &selection, &bundle)?;
+
+        let zip = root.path().join("tree.zip");
+        assert!(pack_zip(&selection, &zip).is_err());
+        assert!(!zip.exists());
+        let tar_gz = root.path().join("tree.tar.gz");
+        assert!(pack_tar_gz(&selection, &tar_gz).is_err());
+        assert!(!tar_gz.exists());
+
+        for (target, tar) in [(&zip, false), (&tar_gz, true)] {
+            fs::write(target, b"existing archive")?;
+            let result = if tar {
+                pack_tar_gz(&selection, target)
+            } else {
+                pack_zip(&selection, target)
+            };
+            assert!(result.is_err());
+            assert_eq!(fs::read(target)?, b"existing archive");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_link_in_an_archive_is_never_published() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let bundle = root.path().join("malicious.tar.gz");
+        let file = File::create(&bundle)?;
+        let api = Library::open()?;
+        let mut writer = Writer::open(&api, &file, Format::TarGz)?;
+        writer.symlink_entry(Path::new("tree/link"), "file")?;
+        writer.end_entry()?;
+        writer.close()?;
+
         let identity = FileIdentity::from_path(&bundle)?;
         let index = Index::open(bundle.clone(), identity)?;
         assert!(index.preview(Path::new("tree/link"), 12).is_err());
         let target = root.path().join("destination");
         assert!(extract(&bundle, identity, &target).is_err());
         assert!(!target.exists());
-        assert!(pack_zip(&selection, &root.path().join("no-links.zip")).is_err());
-        assert!(!root.path().join("no-links.zip").exists());
         Ok(())
     }
 }
