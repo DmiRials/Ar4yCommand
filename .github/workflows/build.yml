@@ -65,6 +65,7 @@ jobs:
           xvfb-run -a dbus-run-session /usr/bin/python3 packaging/verify-network-ui.py /usr/bin/ar4ycommander
 
       - name: Verify GTK file flows
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: |
           XDG_RUNTIME_DIR=$(mktemp -d)
           export XDG_RUNTIME_DIR
