@@ -858,12 +858,18 @@ fn plugin_row(
                 match result {
                     Ok(Ok(root)) => {
                         plugins::sync_managed_wdx(&state.preferences.settings, &root);
-                        let _ = state.preferences.settings.save();
-                        ui.catalog_status.set_text(if enable {
-                            crate::tr!("Плагин включён.")
+                        if let Err(error) = state.preferences.settings.save() {
+                            ui.catalog_status.set_text(&crate::trf!(
+                                "Плагин переключён, но настройки не сохранены: {error}",
+                                error = error
+                            ));
                         } else {
-                            crate::tr!("Плагин отключён.")
-                        });
+                            ui.catalog_status.set_text(if enable {
+                                crate::tr!("Плагин включён.")
+                            } else {
+                                crate::tr!("Плагин отключён.")
+                            });
+                        }
                         render_catalog(&ui, &state);
                     }
                     Ok(Err(error)) => ui.catalog_status.set_text(&crate::trf!(
@@ -904,9 +910,15 @@ fn plugin_row(
                 match result {
                     Ok(Ok((root, path))) => {
                         plugins::sync_managed_wdx(&state.preferences.settings, &root);
-                        let _ = state.preferences.settings.save();
-                        ui.catalog_status
-                            .set_text(&crate::trf!("Откат выполнен: {}", path_label(&path)));
+                        if let Err(error) = state.preferences.settings.save() {
+                            ui.catalog_status.set_text(&crate::trf!(
+                                "Откат выполнен, но настройки не сохранены: {error}",
+                                error = error
+                            ));
+                        } else {
+                            ui.catalog_status
+                                .set_text(&crate::trf!("Откат выполнен: {}", path_label(&path)));
+                        }
                         render_catalog(&ui, &state);
                     }
                     Ok(Err(error)) => ui.catalog_status.set_text(&crate::trf!(

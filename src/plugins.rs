@@ -327,7 +327,7 @@ fn single_name(value: &str) -> bool {
     )
 }
 
-fn has_plugin_extension(path: &Path) -> bool {
+pub(crate) fn has_plugin_extension(path: &Path) -> bool {
     path.extension()
         .and_then(|value| value.to_str())
         .is_some_and(|value| ALLOWED_EXTENSIONS.contains(&value.to_ascii_lowercase().as_str()))
@@ -1336,6 +1336,14 @@ pub fn rollback(root: &Path, id: &str) -> Result<PathBuf, String> {
 }
 
 pub fn remove_installed(root: &Path, id: &str) -> Result<bool, String> {
+    remove_installed_with_save(root, id, save_registry)
+}
+
+fn remove_installed_with_save(
+    root: &Path,
+    id: &str,
+    save: impl FnOnce(&Path, &PluginRegistry) -> Result<(), String>,
+) -> Result<bool, String> {
     if !valid_id(id) {
         return Err(crate::tr!("Недопустимый идентификатор плагина.").into());
     }
@@ -1343,12 +1351,11 @@ pub fn remove_installed(root: &Path, id: &str) -> Result<bool, String> {
     ensure_not_required_by_enabled_dependents(&registry, id)?;
     let existed = registry.plugins.iter().any(|plugin| plugin.id == id);
     let (current, backup, rollback) = managed_directories(root, id);
+    let mut directories = Vec::new();
     for directory in [&current, &backup, &rollback] {
         match fs::symlink_metadata(directory) {
             Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
-                fs::remove_dir_all(directory).map_err(|error| {
-                    crate::trf!("Не удалось удалить файлы плагина: {error}", error = error)
-                })?;
+                directories.push(directory.clone());
             }
             Ok(_) => {
                 return Err(crate::tr!("Папка плагина имеет недопустимый тип.").into());
@@ -1362,9 +1369,69 @@ pub fn remove_installed(root: &Path, id: &str) -> Result<bool, String> {
             }
         }
     }
+
+    // Move the old versions aside before persisting the registry. If the registry
+    // cannot be written, they can be restored without losing the installed files.
+    let quarantine = tempfile::Builder::new()
+        .prefix(".remove-")
+        .tempdir_in(root)
+        .map_err(|error| {
+            crate::trf!(
+                "Не удалось подготовить удаление плагина: {error}",
+                error = error
+            )
+        })?;
+    let mut moved = Vec::with_capacity(directories.len());
+    for directory in directories {
+        let Some(name) = directory.file_name() else {
+            let _ = restore_quarantined_directories(&moved);
+            return Err(crate::tr!("Не удалось определить имя папки плагина.").into());
+        };
+        let target = quarantine.path().join(name);
+        if let Err(error) = fs::rename(&directory, &target) {
+            if let Err(restore_error) = restore_quarantined_directories(&moved) {
+                let quarantine_path = quarantine.keep();
+                return Err(crate::trf!(
+                    "Не удалось удалить файлы плагина: {error}. Не удалось восстановить файлы: {restore_error}. Они сохранены в {}.",
+                    error = error,
+                    restore_error = restore_error,
+                    quarantine_path.display()
+                ));
+            }
+            return Err(crate::trf!(
+                "Не удалось удалить файлы плагина: {error}",
+                error = error
+            ));
+        }
+        moved.push((directory, target));
+    }
+
     registry.plugins.retain(|plugin| plugin.id != id);
-    save_registry(root, &registry)?;
+    if let Err(error) = save(root, &registry) {
+        if let Err(restore_error) = restore_quarantined_directories(&moved) {
+            let quarantine_path = quarantine.keep();
+            return Err(crate::trf!(
+                "Не удалось сохранить реестр плагинов: {error}. Не удалось восстановить файлы плагина: {restore_error}. Они сохранены в {}.",
+                error = error,
+                restore_error = restore_error,
+                quarantine_path.display()
+            ));
+        }
+        return Err(error);
+    }
     Ok(existed)
+}
+
+fn restore_quarantined_directories(moved: &[(PathBuf, PathBuf)]) -> Result<(), String> {
+    for (original, quarantined) in moved.iter().rev() {
+        fs::rename(quarantined, original).map_err(|error| {
+            crate::trf!(
+                "Не удалось восстановить файлы плагина: {error}",
+                error = error
+            )
+        })?;
+    }
+    Ok(())
 }
 
 pub fn sync_managed_wdx(settings: &crate::settings::Settings, root: &Path) {
@@ -1510,6 +1577,23 @@ mod tests {
             Some(PathBuf::from("folder/plugin.wdx"))
         );
         assert_eq!(sanitize_relative("../plugin.wdx"), None);
+    }
+
+    #[test]
+    fn recognizes_plugin_extensions_case_insensitively() {
+        for name in [
+            "plugin.wdx",
+            "plugin.WDX",
+            "plugin.so",
+            "plugin.SO",
+            "plugin.lua",
+            "plugin.LUA",
+        ] {
+            assert!(has_plugin_extension(Path::new(name)), "{name}");
+        }
+        for name in ["plugin.dll", "plugin.wdx.bak", "plugin"] {
+            assert!(!has_plugin_extension(Path::new(name)), "{name}");
+        }
     }
 
     fn catalog_plugin(id: &str, version: &str, dependencies: &[&str]) -> Plugin {
@@ -2062,6 +2146,54 @@ mod tests {
         assert!(result.is_err());
         assert!(!root.join("exif").exists());
         assert!(!root.join(".backup-exif").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn registry_save_failure_rolls_back_plugin_removal() -> Result<(), String> {
+        let root = tempfile::tempdir()
+            .map_err(|error| error.to_string())?
+            .keep();
+        for (directory, file) in [
+            ("exif", "exif.wdx"),
+            (".backup-exif", "old.wdx"),
+            (".rollback-exif", "pending.wdx"),
+        ] {
+            let directory = root.join(directory);
+            fs::create_dir(&directory).map_err(|error| error.to_string())?;
+            fs::write(directory.join(file), b"plugin").map_err(|error| error.to_string())?;
+        }
+        let registry = PluginRegistry {
+            version: REGISTRY_VERSION,
+            plugins: vec![InstalledPlugin {
+                id: "exif".into(),
+                name: "EXIF".into(),
+                version: "1.0.0".into(),
+                source: "https://example.org/catalog.json".into(),
+                sha256: "a".repeat(64),
+                entry: "exif.wdx".into(),
+                dependencies: Vec::new(),
+                enabled: true,
+                installed_at: 10,
+                previous: None,
+            }],
+        };
+        save_registry(&root, &registry)?;
+
+        let result =
+            remove_installed_with_save(&root, "exif", |_, _| Err("registry write failed".into()));
+
+        assert!(result.is_err());
+        assert!(root.join("exif/exif.wdx").is_file());
+        assert!(root.join(".backup-exif/old.wdx").is_file());
+        assert!(root.join(".rollback-exif/pending.wdx").is_file());
+        assert_eq!(load_registry(&root)?.plugins.len(), 1);
+        assert!(
+            fs::read_dir(&root)
+                .map_err(|error| error.to_string())?
+                .filter_map(Result::ok)
+                .all(|entry| !entry.file_name().to_string_lossy().starts_with(".remove-"))
+        );
         Ok(())
     }
 

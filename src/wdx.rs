@@ -68,13 +68,7 @@ pub fn is_numeric(kind: u8) -> bool {
 
 fn plugin_path(plugin: &str) -> Result<PathBuf, String> {
     let path = PathBuf::from(plugin.trim());
-    if path.is_absolute()
-        && path.is_file()
-        && matches!(
-            path.extension().and_then(OsStr::to_str),
-            Some("wdx" | "so" | "lua")
-        )
-    {
+    if path.is_absolute() && path.is_file() && crate::plugins::has_plugin_extension(&path) {
         Ok(path)
     } else {
         Err(crate::tr!("Укажите полный путь к Linux-плагину .wdx, .so или .lua.").into())
@@ -177,7 +171,11 @@ fn run_worker(
     file: Option<&Path>,
     cancel: &AtomicBool,
 ) -> Result<String, String> {
-    let mut command = if plugin.extension() == Some(OsStr::new("lua")) {
+    let mut command = if plugin
+        .extension()
+        .and_then(OsStr::to_str)
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("lua"))
+    {
         let mut command = Command::new("luajit");
         command.args(["-e", LUA_WORKER, "-"]);
         command
@@ -381,21 +379,7 @@ fn native_value(plugin: &OsStr, field: &OsStr, file: Option<&OsStr>) -> Result<S
             let mut value = [0u64; 512];
             let buffer = value.as_mut_ptr().cast();
             let kind = get_value(file.as_mut_ptr().cast(), index, 0, buffer, 4096, 0);
-            return match kind {
-                1 => Ok(buffer.cast::<i32>().read().to_string()),
-                2 => Ok(buffer.cast::<i64>().read().to_string()),
-                3 => Ok(buffer.cast::<f64>().read().to_string()),
-                6 => Ok((buffer.cast::<i32>().read() != 0).to_string()),
-                7 | 8 => {
-                    let bytes = std::slice::from_raw_parts(buffer.cast::<u8>(), 4096);
-                    Ok(String::from_utf8_lossy(
-                        bytes.split(|byte| *byte == 0).next().unwrap_or_default(),
-                    )
-                    .into_owned())
-                }
-                -5..=-2 => Ok(String::new()),
-                _ => Err(format!("Неподдерживаемый результат WDX ({kind}).")),
-            };
+            return decode_native_result(kind, &value);
         }
         if field.is_empty() {
             return Ok(fields);
@@ -405,6 +389,25 @@ fn native_value(plugin: &OsStr, field: &OsStr, file: Option<&OsStr>) -> Result<S
         "Поле WDX «{}» не найдено.",
         field.to_string_lossy()
     ))
+}
+
+fn decode_native_result(kind: c_int, value: &[u64; 512]) -> Result<String, String> {
+    match kind {
+        // FT_NOMATCH and the error/no-value codes are normal empty results.
+        -5..=-1 => Ok(String::new()),
+        1 => Ok(unsafe { value.as_ptr().cast::<i32>().read() }.to_string()),
+        2 => Ok(unsafe { value.as_ptr().cast::<i64>().read() }.to_string()),
+        3 => Ok(unsafe { value.as_ptr().cast::<f64>().read() }.to_string()),
+        6 => Ok((unsafe { value.as_ptr().cast::<i32>().read() } != 0).to_string()),
+        7 | 8 => {
+            let bytes = unsafe { std::slice::from_raw_parts(value.as_ptr().cast::<u8>(), 4096) };
+            Ok(
+                String::from_utf8_lossy(bytes.split(|byte| *byte == 0).next().unwrap_or_default())
+                    .into_owned(),
+            )
+        }
+        _ => Err(format!("Неподдерживаемый результат WDX ({kind}).")),
+    }
 }
 
 #[cfg(test)]
@@ -452,5 +455,28 @@ mod tests {
         assert_eq!(fields[0].kind, 2);
         assert_eq!(fields[1].kind, 3);
         assert!(!is_numeric(fields[511].kind));
+    }
+
+    #[test]
+    fn treats_nomatch_and_error_codes_as_empty_values() {
+        let value = [0_u64; 512];
+        for kind in [-1, -2, -3, -4, -5] {
+            assert_eq!(decode_native_result(kind, &value).unwrap(), "");
+        }
+        assert!(decode_native_result(0, &value).is_err());
+    }
+
+    #[test]
+    fn accepts_plugin_extensions_case_insensitively() -> Result<(), String> {
+        let root = tempfile::tempdir().map_err(|error| error.to_string())?;
+        for extension in ["wdx", "WDX", "so", "So", "lua", "LUA"] {
+            let path = root.path().join(format!("plugin.{extension}"));
+            std::fs::write(&path, b"plugin").map_err(|error| error.to_string())?;
+            assert_eq!(plugin_path(path.to_str().ok_or("non-utf8 path")?)?, path);
+        }
+        let unsupported = root.path().join("plugin.dll");
+        std::fs::write(&unsupported, b"plugin").map_err(|error| error.to_string())?;
+        assert!(plugin_path(unsupported.to_str().ok_or("non-utf8 path")?).is_err());
+        Ok(())
     }
 }
