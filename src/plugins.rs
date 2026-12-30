@@ -537,6 +537,7 @@ fn download(url: &str, destination: &Path, max_bytes: u64) -> Result<(), String>
     Ok(())
 }
 
+#[cfg(test)]
 fn sha256(path: &Path) -> Result<String, String> {
     let mut file = fs::File::open(path).map_err(|error| {
         crate::trf!(
@@ -898,7 +899,25 @@ fn install_package_with(
         package,
         work,
     } = installation;
-    let actual = sha256(package)?;
+    let mut package_bytes = Vec::new();
+    crate::file_commands::regular(package)
+        .and_then(|file| {
+            file.take(MAX_PACKAGE_BYTES + 1)
+                .read_to_end(&mut package_bytes)
+        })
+        .map_err(|error| {
+            crate::trf!(
+                "Не удалось прочитать пакет для проверки подписи: {error}",
+                error = error
+            )
+        })?;
+    if package_bytes.is_empty() || package_bytes.len() as u64 > MAX_PACKAGE_BYTES {
+        return Err(crate::tr!("Загруженный файл пуст или превышает допустимый размер.").into());
+    }
+    let actual: String = Sha256::digest(&package_bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
     if !actual.eq_ignore_ascii_case(&plugin.sha256) {
         return Err(crate::trf!(
             "SHA-256 не совпадает. Ожидалось {expected}, получено {actual}. Установка отменена.",
@@ -906,13 +925,11 @@ fn install_package_with(
             actual = actual
         ));
     }
-    let package_bytes = fs::read(package).map_err(|error| {
-        crate::trf!(
-            "Не удалось прочитать пакет для проверки подписи: {error}",
-            error = error
-        )
-    })?;
     verify_package_signature(plugin, &package_bytes, trusted_keys)?;
+    let verified = work.join("verified-package");
+    fs::write(&verified, &package_bytes).map_err(|error| error.to_string())?;
+    drop(package_bytes);
+    let package = verified.as_path();
 
     let final_dir = root.join(&plugin.id);
     let staged_root = if plugin.is_archive() {

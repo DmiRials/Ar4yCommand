@@ -6,6 +6,10 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use super::{Commander, LoadIntent, workspaces};
@@ -1230,6 +1234,15 @@ fn run_command(state: &Rc<Commander>, entry: &gtk::Entry) {
     entry.set_text("");
     state.update_buttons();
     state.set_status(crate::tr!("Выполняется команда…"));
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let worker_cancel = cancelled.clone();
+    let cancel_flag = cancelled.clone();
+    state.cancel.set_sensitive(true);
+    state.cancel.set_visible(true);
+    let cancel_handler = state.cancel.connect_clicked(move |button| {
+        cancel_flag.store(true, Ordering::Relaxed);
+        button.set_sensitive(false);
+    });
     let weak = Rc::downgrade(state);
     glib::spawn_future_local(async move {
         let result = gio::spawn_blocking(
@@ -1252,13 +1265,15 @@ fn run_command(state: &Rc<Commander>, entry: &gtk::Entry) {
                     let mut truncated = false;
                     let mut exited = None;
                     loop {
+                        if worker_cancel.load(Ordering::Relaxed) {
+                            return Err(std::io::ErrorKind::Interrupted.into());
+                        }
                         match output.read(&mut buffer) {
                             Ok(0) => {
-                                let status = match exited {
-                                    Some(status) => status,
-                                    None => child.wait()?,
-                                };
-                                break Ok((status, bytes, truncated));
+                                if let Some(status) = exited {
+                                    break Ok((status, bytes, truncated));
+                                }
+                                std::thread::sleep(std::time::Duration::from_millis(10));
                             }
                             Ok(count) => {
                                 let keep = count.min(OUTPUT_LIMIT - bytes.len());
@@ -1303,10 +1318,15 @@ fn run_command(state: &Rc<Commander>, entry: &gtk::Entry) {
         let Some(state) = weak.upgrade() else {
             return;
         };
+        state.cancel.disconnect(cancel_handler);
+        state.cancel.set_visible(false);
         state.busy.set(false);
         state.update_buttons();
         state.refresh();
         match result {
+            _ if cancelled.load(Ordering::Relaxed) => {
+                state.set_status(crate::tr!("Команда прервалась."))
+            }
             Ok(Ok((status, output))) => {
                 state.set_status(if status.success() {
                     crate::tr!("Команда выполнена.")
