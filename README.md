@@ -74,14 +74,17 @@
 | <img src="docs/icons/debian.svg" width="20" height="20" alt="Debian" title="Debian"> <img src="docs/icons/linux.svg" width="20" height="20" alt="Linux" title="Linux"> **Portable binary · Debian 12 ABI**<br>`ar4ycommander-debian12-x86_64.tar.gz`<br>`ar4ycommander-debian12-aarch64.tar.gz` | Системы с библиотеками Debian 12 | x86-64, ARM64 |
 | <img src="docs/icons/linux.svg" width="20" height="20" alt="Linux" title="Linux"> **Source archive**<br>`ar4ycommander-0.3.7-source.tar.gz` | Сборка из исходников | Любая |
 
-### Установочный скрипт
+### ⚡ Установочный скрипт
 
-```sh
-curl -fLO https://raw.githubusercontent.com/ar4y-dru/Ar4yCommand/main/install.sh
-sh install.sh
-```
-
-Скрипт выбирает пакет по дистрибутиву и архитектуре. Запускайте его от своего пользователя. Перед установкой он проверяет SHA‑256. Если Flatpak отсутствует, скрипт может установить его через `pacman`, `zypper`, `apt-get`, `dnf` или `apk` после подтверждения в терминале.
+> [!IMPORTANT]
+> **Рекомендуемый способ для большинства пользователей**
+>
+> ```sh
+> curl -fLO https://raw.githubusercontent.com/ar4y-dru/Ar4yCommand/main/install.sh
+> sh install.sh
+> ```
+>
+> Скрипт сам определит дистрибутив и архитектуру, проверит SHA‑256 и установит подходящий пакет. Запускайте его от своего пользователя. Если Flatpak отсутствует, скрипт может установить его через `pacman`, `zypper`, `apt-get`, `dnf` или `apk` после подтверждения в терминале.
 
 | Дистрибутив x86‑64 | Пакет по умолчанию | Проверка перед релизом |
 | --- | --- | --- |

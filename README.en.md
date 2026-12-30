@@ -115,17 +115,17 @@ and selects the correct asset automatically.
 | <img src="docs/icons/debian.svg" width="20" height="20" alt="Debian" title="Debian"> <img src="docs/icons/linux.svg" width="20" height="20" alt="Linux" title="Linux"> **Portable binary · Debian 12 ABI**<br>`ar4ycommander-debian12-x86_64.tar.gz`<br>`ar4ycommander-debian12-aarch64.tar.gz` | Systems with Debian 12 libraries | x86-64, ARM64 |
 | <img src="docs/icons/linux.svg" width="20" height="20" alt="Linux" title="Linux"> **Source archive**<br>`ar4ycommander-0.3.7-source.tar.gz` | Build from source | Any |
 
-### Install script
+### ⚡ Install script
 
-```sh
-curl -fLO https://raw.githubusercontent.com/ar4y-dru/Ar4yCommand/main/install.sh
-sh install.sh
-```
-
-Run the script as your regular user. It detects the distribution and architecture,
-verifies SHA-256, and installs the matching package. If Flatpak is required but not
-installed, the script offers to install it with `pacman`, `zypper`, `apt-get`, `dnf`,
-or `apk`.
+> [!IMPORTANT]
+> **Recommended method for most users**
+>
+> ```sh
+> curl -fLO https://raw.githubusercontent.com/ar4y-dru/Ar4yCommand/main/install.sh
+> sh install.sh
+> ```
+>
+> The script detects the distribution and architecture, verifies SHA-256, and installs the matching package. Run it as your regular user. If Flatpak is required but not installed, the script offers to install it with `pacman`, `zypper`, `apt-get`, `dnf`, or `apk`.
 
 To preview the selected asset without installing:
 
