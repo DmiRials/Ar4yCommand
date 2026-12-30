@@ -90,7 +90,7 @@ enum LoadIntent {
 struct Commander {
     window: glib::WeakRef<gtk::ApplicationWindow>,
     panes: [Panel; 2],
-    actions: [gtk::Button; 6],
+    actions: Vec<(Action, gtk::Button)>,
     bindings: RefCell<[shortcuts::Binding; shortcuts::COMMANDS.len()]>,
     rail: rail::Rail,
     destinations: [Location; 6],
@@ -337,17 +337,7 @@ impl Commander {
                 }
             });
         }
-        for (action, button) in [
-            Action::View,
-            Action::Edit,
-            Action::Copy,
-            Action::Move,
-            Action::NewFolder,
-            Action::Trash,
-        ]
-        .into_iter()
-        .zip(&self.actions)
-        {
+        for &(action, ref button) in &self.actions {
             let weak = Rc::downgrade(self);
             button.connect_clicked(move |_| {
                 if let Some(state) = weak.upgrade() {
@@ -380,6 +370,10 @@ impl Commander {
 
     fn key(self: &Rc<Self>, key: gdk::Key, modifiers: gdk::ModifierType) -> glib::Propagation {
         use gdk::{Key as K, ModifierType as M};
+        // Capture runs before VTE. Let the shell handle Tab, Ctrl+R and function keys.
+        if self.terminal.has_focus() {
+            return glib::Propagation::Proceed;
+        }
         let relevant = modifiers
             & (M::CONTROL_MASK | M::SHIFT_MASK | M::ALT_MASK | M::SUPER_MASK | M::META_MASK);
         let i = self.active.get();
@@ -483,6 +477,12 @@ impl Commander {
         self.hidden.set_active(!self.hidden.is_active());
     }
 
+    fn action_enabled(&self, action: Action) -> bool {
+        self.actions
+            .iter()
+            .any(|(candidate, button)| *candidate == action && button.is_sensitive())
+    }
+
     fn update_buttons(&self) {
         let i = self.active.get();
         let panel = &self.panes[i];
@@ -503,24 +503,32 @@ impl Commander {
         let remote =
             !panel.loading.get() && current.as_ref().is_some_and(Location::is_transfer_remote);
         let remote_selection = remote && has_selection;
-        for (button, enabled) in self.actions.iter().zip([
-            file || archive && panel.document_entry().is_some(),
-            idle && file,
-            transfer
-                || can_navigate && archive && !peer.loading.get() && local(&other) && has_selection
-                || (can_navigate
-                    && !panel.loading.get()
-                    && !peer.loading.get()
-                    && has_selection
-                    && accepts_network_copy(current.as_ref(), other.as_ref())),
-            idle && (transfer
-                || remote_selection
-                    && !peer.loading.get()
-                    && remote_actions::can_move(current.as_ref(), other.as_ref())),
-            idle && (!panel.loading.get() && local(&current) || remote),
-            idle && (selected || remote_selection),
-        ]) {
-            button.set_sensitive(enabled);
+        for (action, button) in &self.actions {
+            button.set_sensitive(match action {
+                Action::View => file || archive && panel.document_entry().is_some(),
+                Action::Edit => idle && file,
+                Action::Copy => {
+                    transfer
+                        || can_navigate
+                            && archive
+                            && !peer.loading.get()
+                            && local(&other)
+                            && has_selection
+                        || (can_navigate
+                            && !panel.loading.get()
+                            && !peer.loading.get()
+                            && has_selection
+                            && accepts_network_copy(current.as_ref(), other.as_ref()))
+                }
+                Action::Move => {
+                    idle && (transfer
+                        || remote_selection
+                            && !peer.loading.get()
+                            && remote_actions::can_move(current.as_ref(), other.as_ref()))
+                }
+                Action::NewFolder => idle && (!panel.loading.get() && local(&current) || remote),
+                Action::Trash => idle && (selected || remote_selection),
+            });
         }
         for p in &self.panes {
             let has_parent = p

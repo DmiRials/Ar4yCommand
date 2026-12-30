@@ -173,9 +173,12 @@ fn tree_snapshot(
                 check_cancel(cancelled)?;
                 pending.push(child?.path());
                 if pending.len() + entries.len() > 100_000 {
-                    return Err(io::Error::other(crate::tr!(
-                        "Слишком много объектов для проверки перемещения. Используйте F5."
-                    )));
+                    return Err(io::Error::other(
+                        crate::tr!(
+                            "Слишком много объектов для проверки перемещения. Используйте F5."
+                        )
+                        .replace("F5", crate::tr!("Копировать")),
+                    ));
                 }
             }
         }

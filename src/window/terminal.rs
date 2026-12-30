@@ -88,6 +88,10 @@ impl Panel {
         panel
     }
 
+    pub(super) fn has_focus(&self) -> bool {
+        self.host.focus_child().is_some()
+    }
+
     pub(super) fn hide(&self) {
         self.root.set_reveal_child(false);
         while let Some(child) = self.host.first_child() {
@@ -156,7 +160,6 @@ impl Panel {
         let environment = terminal_environment();
         let env = environment.iter().map(String::as_str).collect::<Vec<_>>();
         let weak = std::rc::Rc::downgrade(state);
-        let weak_host = self.host.downgrade();
         let terminal_scroller_for_error = terminal_scroller.clone();
         terminal.spawn_async(
             PtyFlags::DEFAULT,
@@ -169,10 +172,20 @@ impl Panel {
             None::<&gio::Cancellable>,
             move |result| {
                 if let Err(error) = result {
-                    if let Some(host) = weak_host.upgrade() {
-                        host.remove(&terminal_scroller_for_error);
-                    }
                     if let Some(state) = weak.upgrade() {
+                        let panel = &state.terminal;
+                        // A newer shell may already occupy the drawer.
+                        if panel.host.first_child().as_ref()
+                            != Some(terminal_scroller_for_error.upcast_ref::<gtk::Widget>())
+                        {
+                            return;
+                        }
+                        let restore_focus = panel.has_focus();
+                        panel.hide();
+                        panel.root.set_visible(false);
+                        if restore_focus {
+                            state.panes[state.active.get()].view.grab_focus();
+                        }
                         state.set_status(&crate::trf!(
                             "Не удалось запустить оболочку: {error}",
                             error = error

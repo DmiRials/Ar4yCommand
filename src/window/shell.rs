@@ -115,15 +115,18 @@ pub async fn build(app: &gtk::Application) {
     let strip = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     strip.set_homogeneous(true);
     strip.add_css_class("action-strip");
-    let actions = [
-        action_button("F3", crate::tr!("Просмотр")),
-        action_button("F4", crate::tr!("Правка")),
-        action_button("F5", crate::tr!("Копировать")),
-        action_button("F6", crate::tr!("Переместить")),
-        action_button("F7", crate::tr!("Новая папка")),
-        action_button("F8", crate::tr!("В корзину")),
-    ];
-    for button in &actions {
+    let actions: Vec<_> = shortcuts::COMMANDS
+        .iter()
+        .filter_map(|&(_, title, (key, mods), action)| {
+            action.map(|action| {
+                (
+                    action,
+                    action_button(&gtk::accelerator_get_label(key, mods), crate::tr!(title)),
+                )
+            })
+        })
+        .collect();
+    for (_, button) in &actions {
         strip.append(button);
     }
     content.append(&strip);

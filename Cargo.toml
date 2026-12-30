@@ -19,6 +19,7 @@ libsecret = "0.8"
 keepass = { version = "0.8", default-features = false, features = ["save_kdbx4"] }
 regex = "1"
 rustix = { version = "1", features = ["fs"] }
+semver = "1"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"

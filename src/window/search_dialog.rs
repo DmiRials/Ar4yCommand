@@ -688,7 +688,7 @@ pub(super) fn open(state: &Rc<Commander>) {
                         root.parent().unwrap_or(root).to_owned()
                     }
                 });
-                let report = search::run(query, &cancel)?;
+                let mut report = search::run(query, &cancel)?;
                 let labels = report
                     .paths
                     .iter()
@@ -697,9 +697,9 @@ pub(super) fn open(state: &Rc<Commander>) {
                 let colors = report
                     .paths
                     .iter()
-                    .map(|path| crate::files::read_label_path(path))
+                    .map(|path| if cancel.load(Ordering::Relaxed) {None} else {crate::files::read_label_path(path)})
                     .collect::<Vec<_>>();
-                Ok::<_, String>((report, root, labels, colors))
+                report.cancelled |= cancel.load(Ordering::Relaxed); Ok::<_, String>((report, root, labels, colors))
             })
             .await;
             running.replace(None);
