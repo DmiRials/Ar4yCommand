@@ -2,6 +2,7 @@ use std::{
     collections::{HashMap, HashSet},
     fs,
     io::{self, Read},
+    os::unix::fs::OpenOptionsExt,
     path::{Component, Path, PathBuf},
     process::Command,
     time::{SystemTime, UNIX_EPOCH},
@@ -9,6 +10,7 @@ use std::{
 
 use ed25519_dalek::{Signature, VerifyingKey};
 use gtk::glib;
+use rustix::fs::{FlockOperation, OFlags, flock};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -718,6 +720,30 @@ fn verify_package_signature(
         })
 }
 
+fn lock_registry(root: &Path) -> Result<fs::File, String> {
+    let result = (|| -> io::Result<fs::File> {
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
+            .open(root.join(".registry.lock"))?;
+        if !file.metadata()?.is_file() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        flock(&file, FlockOperation::NonBlockingLockExclusive)?;
+        Ok(file)
+    })();
+    result.map_err(|error| {
+        crate::trf!(
+            "Не удалось подготовить реестр плагинов: {error}",
+            error = error
+        )
+    })
+}
+
 pub fn install_from_source(
     plugin: &Plugin,
     source: &str,
@@ -726,6 +752,7 @@ pub fn install_from_source(
 ) -> Result<PathBuf, String> {
     validate_install_policy(plugin, source, allowlist)?;
     let root = plugins_dir()?;
+    let _lock = lock_registry(&root)?;
     install_in(&root, plugin, source, allowlist, trusted_keys)
 }
 
@@ -1365,6 +1392,7 @@ fn ensure_dependencies_enabled(
 }
 
 pub fn set_enabled(root: &Path, id: &str, enabled: bool) -> Result<Option<PathBuf>, String> {
+    let _lock = lock_registry(root)?;
     if !valid_id(id) {
         return Err(crate::tr!("Недопустимый идентификатор плагина.").into());
     }
@@ -1388,6 +1416,7 @@ pub fn set_enabled(root: &Path, id: &str, enabled: bool) -> Result<Option<PathBu
 }
 
 pub fn rollback(root: &Path, id: &str) -> Result<PathBuf, String> {
+    let _lock = lock_registry(root)?;
     if !valid_id(id) {
         return Err(crate::tr!("Недопустимый идентификатор плагина.").into());
     }
@@ -1490,6 +1519,7 @@ pub fn rollback(root: &Path, id: &str) -> Result<PathBuf, String> {
 }
 
 pub fn remove_installed(root: &Path, id: &str) -> Result<bool, String> {
+    let _lock = lock_registry(root)?;
     remove_installed_with_save(root, id, save_registry)
 }
 
@@ -2156,6 +2186,16 @@ mod tests {
         assert!(compare_versions("1.0.0", "1.0.0-rc.1").is_gt());
         assert!(compare_versions("1.0.0+a", "1.0.0+b").is_eq());
         assert!(compare_versions("v1.2", "1.2.0").is_eq());
+    }
+
+    #[test]
+    fn registry_lock_serializes_mutations() -> Result<(), String> {
+        let root = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let first = lock_registry(root.path())?;
+        assert!(lock_registry(root.path()).is_err());
+        drop(first);
+        assert!(lock_registry(root.path()).is_ok());
+        Ok(())
     }
 
     #[test]
