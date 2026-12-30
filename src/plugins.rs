@@ -1189,12 +1189,18 @@ fn load_registry(root: &Path) -> Result<PluginRegistry, String> {
     if !metadata.is_file() || metadata.file_type().is_symlink() || metadata.len() > 1024 * 1024 {
         return Err(crate::tr!("Реестр плагинов имеет недопустимый размер или тип.").into());
     }
-    let text = fs::read_to_string(&path).map_err(|error| {
-        crate::trf!(
-            "Не удалось прочитать реестр плагинов: {error}",
-            error = error
-        )
-    })?;
+    let mut text = String::new();
+    crate::file_commands::regular(&path)
+        .and_then(|file| file.take(1024 * 1024 + 1).read_to_string(&mut text))
+        .map_err(|error| {
+            crate::trf!(
+                "Не удалось прочитать реестр плагинов: {error}",
+                error = error
+            )
+        })?;
+    if text.len() > 1024 * 1024 {
+        return Err(crate::tr!("Реестр плагинов имеет недопустимый размер или тип.").into());
+    }
     let mut registry = serde_json::from_str::<PluginRegistry>(&text).map_err(|error| {
         crate::trf!(
             "Не удалось разобрать реестр плагинов: {error}",
