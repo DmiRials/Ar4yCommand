@@ -264,8 +264,12 @@ fn decode(bytes: &[u8], encoding: u32) -> String {
     }
 }
 
-fn read_content(path: &std::path::Path, archive: bool, cancel: &AtomicBool) -> io::Result<Vec<u8>> {
-    use std::process::{Command, Stdio};
+fn matches_content(
+    path: &std::path::Path,
+    archive: bool,
+    cancel: &AtomicBool,
+    check: impl Fn(&[u8]) -> bool,
+) -> io::Result<bool> {
     let archive_name = path
         .file_name()
         .unwrap_or_default()
@@ -285,28 +289,24 @@ fn read_content(path: &std::path::Path, archive: bool, cancel: &AtomicBool) -> i
         ]
         .iter()
         .any(|extension| archive_name.ends_with(extension));
-    let (mut child, stream): (Option<std::process::Child>, Box<dyn Read>) = if use_archive {
-        let mut child = Command::new("bsdtar")
-            .args(["-xOf"])
-            .arg(path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()?;
-        let output = child.stdout.take().expect("piped output");
-        (Some(child), Box::new(output))
-    } else {
-        (None, Box::new(crate::file_commands::regular(path)?))
-    };
+    if use_archive {
+        return crate::archive::matches_content(
+            path,
+            CONTENT_LIMIT,
+            &|| cancel.load(Ordering::Relaxed),
+            check,
+        );
+    }
+    let stream = crate::file_commands::regular(path)?;
     let mut result = Vec::new();
     let mut stream = stream.take(CONTENT_LIMIT + 1);
     let mut buffer = [0; 16384];
-    let result = loop {
+    loop {
         if cancel.load(Ordering::Relaxed) {
             break Err(io::ErrorKind::Interrupted.into());
         }
         match stream.read(&mut buffer) {
-            Ok(0) if result.len() as u64 <= CONTENT_LIMIT => break Ok(result),
+            Ok(0) if result.len() as u64 <= CONTENT_LIMIT => break Ok(check(&result)),
             Ok(0) => {
                 break Err(io::Error::other(crate::tr!(
                     "Превышен лимит чтения содержимого."
@@ -315,17 +315,7 @@ fn read_content(path: &std::path::Path, archive: bool, cancel: &AtomicBool) -> i
             Ok(size) => result.extend_from_slice(&buffer[..size]),
             Err(error) => break Err(error),
         }
-    };
-    drop(stream);
-    if let Some(mut child) = child.take() {
-        if result.is_err() {
-            let _ = child.kill();
-        }
-        if !child.wait()?.success() && result.is_ok() {
-            return Err(io::Error::other(crate::tr!("Архив не прочитан.")));
-        }
     }
-    result
 }
 
 pub fn run(query: Query, cancel: &AtomicBool) -> Result<Report, String> {
@@ -460,19 +450,25 @@ pub fn run(query: Query, cancel: &AtomicBool) -> Result<Report, String> {
             if !meta.is_file() {
                 continue;
             }
-            let data = match read_content(&path, query.archives, cancel) {
-                Ok(data) => data,
+            let check = |data: &[u8]| {
+                if let Some(pattern) = &text {
+                    matches(pattern, &decode(data, query.encoding))
+                } else {
+                    bytes.as_ref().is_some_and(|pattern| {
+                        data.windows(pattern.len()).any(|window| window == pattern)
+                    })
+                }
+            };
+            let matched = match matches_content(&path, query.archives, cancel, check) {
+                Ok(value) => value,
+                Err(_) if cancel.load(Ordering::Relaxed) => {
+                    report.cancelled = true;
+                    break;
+                }
                 Err(_) => {
                     report.unread += 1;
                     continue;
                 }
-            };
-            let matched = if let Some(pattern) = &text {
-                matches(pattern, &decode(&data, query.encoding))
-            } else {
-                bytes.as_ref().is_some_and(|pattern| {
-                    data.windows(pattern.len()).any(|window| window == pattern)
-                })
             };
             if matched == query.negate {
                 continue;
@@ -502,6 +498,10 @@ pub fn run(query: Query, cancel: &AtomicBool) -> Result<Report, String> {
             2 if meta.is_file() => Some(meta.len().to_le_bytes().to_vec()),
             3 if meta.is_file() => match hash(&path, cancel) {
                 Ok(value) => Some(value),
+                Err(_) if cancel.load(Ordering::Relaxed) => {
+                    report.cancelled = true;
+                    break;
+                }
                 Err(_) => {
                     report.unread += 1;
                     continue;
@@ -520,8 +520,8 @@ pub fn run(query: Query, cancel: &AtomicBool) -> Result<Report, String> {
             report.paths.push(path);
         }
     }
-    for group in duplicates.into_values().filter(|group| group.len() > 1) {
-        report.paths.extend(group);
+    if query.duplicates != 0 {
+        select_groups(duplicates.into_values(), &mut report, RESULT_LIMIT);
     }
     report.paths.sort_unstable();
     report.paths.dedup();
@@ -531,6 +531,35 @@ pub fn run(query: Query, cancel: &AtomicBool) -> Result<Report, String> {
     }
     report.cancelled |= cancel.load(Ordering::Relaxed);
     Ok(report)
+}
+
+fn select_groups(groups: impl Iterator<Item = Vec<PathBuf>>, report: &mut Report, limit: usize) {
+    let mut groups: Vec<_> = groups
+        .filter(|g| g.len() > 1)
+        .filter_map(|mut g| {
+            g.sort_unstable();
+            g.dedup();
+            (g.len() > 1).then_some(g)
+        })
+        .collect();
+    groups.sort_unstable_by(|a, b| a[0].cmp(&b[0]));
+    let mut oversized = None;
+    for group in groups {
+        if group.len() <= limit - report.paths.len() {
+            report.paths.extend(group);
+        } else {
+            report.limited = true;
+            if group.len() > limit && oversized.is_none() {
+                oversized = Some(group);
+            }
+        }
+    }
+    let room = limit - report.paths.len();
+    if room >= 2 {
+        report
+            .paths
+            .extend(oversized.into_iter().flatten().take(room));
+    }
 }
 
 pub(crate) fn hash(path: &std::path::Path, cancel: &AtomicBool) -> io::Result<Vec<u8>> {
@@ -579,6 +608,48 @@ mod tests {
         os::unix::fs::{PermissionsExt, symlink},
         path::Path,
     };
+
+    #[test]
+    fn limit_keeps_pairs_together() {
+        let groups = ["a", "b", "c"]
+            .into_iter()
+            .map(|name| vec![Path::new("A").join(name), Path::new("Z").join(name)]);
+        let mut report = Report::default();
+        select_groups(groups, &mut report, 4);
+        assert!(report.limited);
+        assert_eq!(
+            report.paths,
+            ["A/a", "Z/a", "A/b", "Z/b"].map(PathBuf::from)
+        );
+    }
+
+    #[test]
+    fn archive_boundaries_and_budget() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let a = dir.path().join("a");
+        let b = dir.path().join("b");
+        fs::write(&a, b"ABC")?;
+        fs::write(&b, b"DEF")?;
+        let zip = dir.path().join("test.zip");
+        let items = [&a, &b]
+            .into_iter()
+            .map(|p| Ok((p.clone(), crate::files::FileIdentity::from_path(p)?)))
+            .collect::<io::Result<Vec<_>>>()?;
+        crate::archive::pack_zip(&items, &zip)?;
+        let cancel = AtomicBool::new(false);
+        assert!(!matches_content(&zip, true, &cancel, |s| s
+            .windows(2)
+            .any(|w| w == b"CD"))?);
+        assert!(matches_content(&zip, true, &cancel, |s| s == b"DEF")?);
+        assert!(crate::archive::matches_content(&zip, 5, &|| false, |_| false).is_err());
+        assert_eq!(
+            crate::archive::matches_content(&zip, 6, &|| true, |_| false)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::Interrupted
+        );
+        Ok(())
+    }
 
     fn in_directory(root: &Path, query: Query) -> Report {
         run(
