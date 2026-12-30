@@ -294,16 +294,9 @@ impl TreeSnapshot {
         if self.unchanged()? {
             Ok(())
         } else {
-            Err(changed_object(&self.root))
+            Err(super::changed_error(&self.root))
         }
     }
-}
-
-fn changed_object(path: &Path) -> io::Error {
-    io::Error::other(crate::trf!(
-        "Объект «{}» изменился или больше недоступен.",
-        super::display(path.as_os_str())
-    ))
 }
 
 #[derive(Clone)]

@@ -17,6 +17,12 @@
   <launchable type="desktop-id">com.ar4y.Ar4yCommander.desktop</launchable>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.3.8" date="2026-12-30">
+      <description>
+        <p>Add WCX, WLX, and WFX plugin support: manage all four plugin types, use WCX plugins for archive listing and extraction, and run WLX/WFX plugins in isolated ABI workers. Consolidate shared plugin loading, encoding, worker, and network-validation code and expand regression coverage.</p>
+        <p xml:lang="ru">Добавлена поддержка плагинов WCX, WLX и WFX: менеджер работает со всеми четырьмя типами, WCX используется для просмотра и извлечения архивов, а WLX/WFX загружаются в изолированных ABI-worker'ах. Общая логика загрузки плагинов, кодирования, worker-ов и проверки сетевых настроек вынесена в отдельные модули, расширено регрессионное покрытие.</p>
+      </description>
+    </release>
     <release version="0.3.7" date="2026-12-30">
       <description>
         <p>Fix WDX plugin handling: recognize plugin extensions case-insensitively, return empty values for no-match and error codes, roll back plugin removal when the registry cannot be saved, and surface settings-save errors in the UI.</p>

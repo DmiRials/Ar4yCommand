@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use super::NetworkFavorite;
+use super::network_validation::{valid_identity, valid_identity_opt, valid_password};
 use crate::locations::RemoteUri;
 
 // These are the compatibility attributes used by the GVfs SMB/SFTP
@@ -20,7 +21,6 @@ use crate::locations::RemoteUri;
 const SCHEMA_KEY: &str = "xdg:schema";
 const SCHEMA: &str = "org.gnome.keyring.NetworkPassword";
 const MAX_PASSWORDS: usize = 128;
-const MAX_PASSWORD_BYTES: usize = 4096;
 
 type Attributes = BTreeMap<String, String>;
 
@@ -359,14 +359,6 @@ fn credential_attributes(endpoint: &Endpoint, credential: &NetworkCredential) ->
     attributes
 }
 
-fn valid_identity(value: &str) -> bool {
-    !value.is_empty() && value.len() <= 1024 && !value.chars().any(char::is_control)
-}
-
-fn valid_identity_opt(value: Option<&str>) -> bool {
-    value.is_none_or(valid_identity)
-}
-
 #[derive(Default)]
 pub struct RestoreReport {
     pub added: usize,
@@ -453,10 +445,6 @@ pub async fn restore_passwords(records: Vec<SavedPassword>) -> io::Result<Restor
         }
     }
     Ok(report)
-}
-
-fn valid_password(password: &str) -> bool {
-    !password.is_empty() && password.len() <= MAX_PASSWORD_BYTES && !password.contains('\0')
 }
 
 async fn open_service() -> io::Result<Service> {

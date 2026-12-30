@@ -6,13 +6,13 @@
 
 Проект распространяется по [лицензии MIT](LICENSE). Приложение можно использовать, изменять и распространять, в том числе в коммерческих целях. При распространении сохраняйте уведомление об авторских правах и текст лицензии. Сторонние компоненты распространяются на условиях своих лицензий.
 
-Нативный двухпанельный файловый менеджер для Linux на Rust и GTK 4. Поддерживает локальные файловые операции, архивы, встроенный терминал, менеджер WDX-плагинов и сетевые расположения SMB, SFTP, FTP/FTPS, WebDAV, NFS и AFP через GVfs. Слева при запуске открывается текущий рабочий каталог, справа — домашний.
+Нативный двухпанельный файловый менеджер для Linux на Rust и GTK 4. Поддерживает локальные файловые операции, архивы, встроенный терминал, менеджер плагинов WDX, WCX, WLX и WFX и сетевые расположения SMB, SFTP, FTP/FTPS, WebDAV, NFS и AFP через GVfs. Слева при запуске открывается текущий рабочий каталог, справа — домашний.
 
 <p align="center">
   <img src="docs/screenshots/hero.png" alt="ar4yCommander — двухпанельный файловый менеджер для Linux">
 </p>
 
-**Новое в v0.3.7** — исправлен менеджер WDX-плагинов: расширения `.wdx`, `.so` и `.lua` распознаются без учёта регистра, коды «нет совпадения» и ошибок WDX возвращают пустое значение вместо сбоя, а удаление плагина атомарно откатывает файлы при ошибке сохранения реестра. Ошибки сохранения настроек при включении, отключении и откате плагина теперь видны в интерфейсе.
+**Новое в v0.3.8** — добавлена поддержка плагинов WCX, WLX и WFX: менеджер распознаёт и устанавливает все четыре типа, WCX используется для чтения и извлечения поддерживаемых архивов, а WLX и WFX загружаются в изолированных ABI-worker'ах. Общая логика загрузки плагинов, кодирования и worker-ов вынесена в отдельные модули, дублирующиеся реализации и проверки удалены.
 
 ### Скриншоты
 
@@ -32,7 +32,7 @@
 
 Кнопка терминала на центральной панели открывает встроенный терминал в активной локальной папке. Для работы используются VTE4, `TERM=xterm-256color` и поддержка 24-битного цвета; в сетевой папке терминал не открывается.
 
-В **Настройки → Менеджер плагинов…** доступны до 16 HTTPS-источников JSON-каталогов: их можно добавлять, редактировать, временно отключать и удалять. Для WDX-плагинов поддерживаются установка, обновление, переустановка, отключение, включение, откат предыдущей версии и удаление; в списке видны версия, тип, зависимости, источник и состояние подписи. Загрузка принимает архивы и отдельные файлы `.wdx`, `.so` и `.lua`, ограничена по размеру и числу файлов, а пакет проверяется по SHA-256. Дополнительно можно задать список разрешённых SHA-256 и закреплённые открытые ключи Ed25519: при непустом списке ключей подпись проверяется до распаковки архива. Плагины сохраняются в `$XDG_DATA_HOME/ar4ycommander/plugins` (обычно `~/.local/share/ar4ycommander/plugins`), для загрузки нужен `curl`. Плагины выполняются с правами пользователя: устанавливайте только доверенные пакеты, поскольку контрольная сумма и подпись подтверждают целостность и происхождение, но не безопасность кода. Формат каталога и политика безопасности описаны в [docs/plugins.md](docs/plugins.md).
+В **Настройки → Менеджер плагинов…** доступны до 16 HTTPS-источников JSON-каталогов: их можно добавлять, редактировать, временно отключать и удалять. Для плагинов WDX, WCX, WLX и WFX поддерживаются установка, обновление, переустановка, отключение, включение, откат предыдущей версии и удаление; в списке видны версия, тип, зависимости, источник и состояние подписи. Загрузка принимает архивы и отдельные файлы `.wdx`, `.wcx`, `.wlx`, `.wlx64`, `.wfx`, `.wfx64`, `.so` и `.lua`, ограничена по размеру и числу файлов, а пакет проверяется по SHA-256. Дополнительно можно задать список разрешённых SHA-256 и закреплённые открытые ключи Ed25519: при непустом списке ключей подпись проверяется до распаковки архива. Плагины сохраняются в `$XDG_DATA_HOME/ar4ycommander/plugins` (обычно `~/.local/share/ar4ycommander/plugins`), для загрузки нужен `curl`. WDX используется для поиска свойств, WCX — для чтения и извлечения поддерживаемых архивов. Для WLX и WFX реализованы установка и изолированная ABI-проверка; встроенная панель просмотра WLX и интерфейс виртуальной файловой системы WFX пока не реализованы. Плагины выполняются с правами пользователя: устанавливайте только доверенные пакеты, поскольку контрольная сумма и подпись подтверждают целостность и происхождение, но не безопасность кода. Формат каталога и политика безопасности описаны в [docs/plugins.md](docs/plugins.md).
 
 Встроенный интерфейс доступен на русском, английском, немецком, испанском, французском и украинском языках. В **Настройки → Основные функции → Поведение программы** можно установить внешний языковой пакет JSON размером до 4 МиБ. Приложение проверяет код языка, полный набор ключей и плейсхолдеры, не разрешает заменять встроенные языки и атомарно сохраняет пакет в `$XDG_DATA_HOME/ar4ycommander/languages/<code>.json`. Формат и порядок установки описаны в [docs/languages.md](docs/languages.md).
 
@@ -62,17 +62,17 @@
 
 | Пакет | Дистрибутивы | Архитектура |
 | --- | --- | --- |
-| <img src="docs/icons/ubuntu.svg" width="20" height="20" alt="Ubuntu" title="Ubuntu"> <img src="docs/icons/linuxmint.svg" width="20" height="20" alt="Linux Mint" title="Linux Mint"> <img src="docs/icons/debian.svg" width="20" height="20" alt="Debian" title="Debian"> <img src="docs/icons/popos.svg" width="20" height="20" alt="Pop!_OS" title="Pop!_OS"> <img src="docs/icons/zorin.svg" width="20" height="20" alt="Zorin OS" title="Zorin OS"> **DEB · Ubuntu 24.04 / Debian 13**<br>`ar4ycommander_0.3.7_amd64.deb`<br>`ar4ycommander_0.3.7_arm64.deb` | Ubuntu 24.04, Linux Mint 22.x, Debian 13, LMDE 7, Pop!_OS 24.04, Zorin OS 18.x | x86-64, ARM64 |
-| <img src="docs/icons/debian.svg" width="20" height="20" alt="Debian" title="Debian"> <img src="docs/icons/ubuntu.svg" width="20" height="20" alt="Ubuntu" title="Ubuntu"> <img src="docs/icons/linuxmint.svg" width="20" height="20" alt="Linux Mint" title="Linux Mint"> **DEB · Debian 12 ABI**<br>`ar4ycommander_0.3.7_debian12_amd64.deb`<br>`ar4ycommander_0.3.7_debian12_arm64.deb` | Debian 12, Ubuntu 22.04, Linux Mint 21.x, LMDE 6 | x86-64, ARM64 |
-| <img src="docs/icons/fedora.svg" width="20" height="20" alt="Fedora" title="Fedora"> **RPM · Fedora 44**<br>`ar4ycommander-0.3.7-1.fc44.x86_64.rpm`<br>`ar4ycommander-0.3.7-1.fc44.aarch64.rpm` | Fedora 44 | x86-64, ARM64 |
-| <img src="docs/icons/opensuse.svg" width="20" height="20" alt="openSUSE" title="openSUSE"> **RPM · openSUSE Leap 16**<br>`ar4ycommander-0.3.7-1.opensuse.leap.x86_64.rpm` | openSUSE Leap 16.0 | x86-64 |
-| <img src="docs/icons/opensuse.svg" width="20" height="20" alt="openSUSE" title="openSUSE"> **RPM · openSUSE Tumbleweed**<br>`ar4ycommander-0.3.7-1.opensuse.tumbleweed.x86_64.rpm` | openSUSE Tumbleweed | x86-64 |
-| <img src="docs/icons/archlinux.svg" width="20" height="20" alt="Arch Linux" title="Arch Linux"> <img src="docs/icons/manjaro.svg" width="20" height="20" alt="Manjaro" title="Manjaro"> <img src="docs/icons/endeavouros.svg" width="20" height="20" alt="EndeavourOS" title="EndeavourOS"> <img src="docs/icons/cachyos.svg" width="20" height="20" alt="CachyOS" title="CachyOS"> **Pacman**<br>`ar4ycommander-0.3.7-1-x86_64.pkg.tar.zst` | Arch Linux, Manjaro, EndeavourOS, CachyOS | x86-64 |
+| <img src="docs/icons/ubuntu.svg" width="20" height="20" alt="Ubuntu" title="Ubuntu"> <img src="docs/icons/linuxmint.svg" width="20" height="20" alt="Linux Mint" title="Linux Mint"> <img src="docs/icons/debian.svg" width="20" height="20" alt="Debian" title="Debian"> <img src="docs/icons/popos.svg" width="20" height="20" alt="Pop!_OS" title="Pop!_OS"> <img src="docs/icons/zorin.svg" width="20" height="20" alt="Zorin OS" title="Zorin OS"> **DEB · Ubuntu 24.04 / Debian 13**<br>`ar4ycommander_0.3.8_amd64.deb`<br>`ar4ycommander_0.3.8_arm64.deb` | Ubuntu 24.04, Linux Mint 22.x, Debian 13, LMDE 7, Pop!_OS 24.04, Zorin OS 18.x | x86-64, ARM64 |
+| <img src="docs/icons/debian.svg" width="20" height="20" alt="Debian" title="Debian"> <img src="docs/icons/ubuntu.svg" width="20" height="20" alt="Ubuntu" title="Ubuntu"> <img src="docs/icons/linuxmint.svg" width="20" height="20" alt="Linux Mint" title="Linux Mint"> **DEB · Debian 12 ABI**<br>`ar4ycommander_0.3.8_debian12_amd64.deb`<br>`ar4ycommander_0.3.8_debian12_arm64.deb` | Debian 12, Ubuntu 22.04, Linux Mint 21.x, LMDE 6 | x86-64, ARM64 |
+| <img src="docs/icons/fedora.svg" width="20" height="20" alt="Fedora" title="Fedora"> **RPM · Fedora 44**<br>`ar4ycommander-0.3.8-1.fc44.x86_64.rpm`<br>`ar4ycommander-0.3.8-1.fc44.aarch64.rpm` | Fedora 44 | x86-64, ARM64 |
+| <img src="docs/icons/opensuse.svg" width="20" height="20" alt="openSUSE" title="openSUSE"> **RPM · openSUSE Leap 16**<br>`ar4ycommander-0.3.8-1.opensuse.leap.x86_64.rpm` | openSUSE Leap 16.0 | x86-64 |
+| <img src="docs/icons/opensuse.svg" width="20" height="20" alt="openSUSE" title="openSUSE"> **RPM · openSUSE Tumbleweed**<br>`ar4ycommander-0.3.8-1.opensuse.tumbleweed.x86_64.rpm` | openSUSE Tumbleweed | x86-64 |
+| <img src="docs/icons/archlinux.svg" width="20" height="20" alt="Arch Linux" title="Arch Linux"> <img src="docs/icons/manjaro.svg" width="20" height="20" alt="Manjaro" title="Manjaro"> <img src="docs/icons/endeavouros.svg" width="20" height="20" alt="EndeavourOS" title="EndeavourOS"> <img src="docs/icons/cachyos.svg" width="20" height="20" alt="CachyOS" title="CachyOS"> **Pacman**<br>`ar4ycommander-0.3.8-1-x86_64.pkg.tar.zst` | Arch Linux, Manjaro, EndeavourOS, CachyOS | x86-64 |
 | <img src="docs/icons/flatpak.svg" width="20" height="20" alt="Flatpak" title="Flatpak"> <img src="docs/icons/linux.svg" width="20" height="20" alt="Linux" title="Linux"> **Flatpak bundle**<br>`com.ar4y.Ar4yCommander-x86_64.flatpak`<br>`com.ar4y.Ar4yCommander-aarch64.flatpak` | Дистрибутивы с Flatpak | x86-64, ARM64 |
-| <img src="docs/icons/appimage.svg" width="20" height="20" alt="AppImage" title="AppImage"> <img src="docs/icons/linux.svg" width="20" height="20" alt="Linux" title="Linux"> **AppImage**<br>`ar4ycommander-0.3.7-x86_64.AppImage`<br>`ar4ycommander-0.3.7-aarch64.AppImage` | Дистрибутивы с FUSE или `--appimage-extract-and-run` | x86-64, ARM64 |
+| <img src="docs/icons/appimage.svg" width="20" height="20" alt="AppImage" title="AppImage"> <img src="docs/icons/linux.svg" width="20" height="20" alt="Linux" title="Linux"> **AppImage**<br>`ar4ycommander-0.3.8-x86_64.AppImage`<br>`ar4ycommander-0.3.8-aarch64.AppImage` | Дистрибутивы с FUSE или `--appimage-extract-and-run` | x86-64, ARM64 |
 | <img src="docs/icons/linux.svg" width="20" height="20" alt="Linux" title="Linux"> **Linux binary**<br>`ar4ycommander-linux-x86_64` и `.tar.gz`<br>`ar4ycommander-linux-aarch64` и `.tar.gz` | Независимый исполняемый файл и архив | x86-64, ARM64 |
 | <img src="docs/icons/debian.svg" width="20" height="20" alt="Debian" title="Debian"> <img src="docs/icons/linux.svg" width="20" height="20" alt="Linux" title="Linux"> **Portable binary · Debian 12 ABI**<br>`ar4ycommander-debian12-x86_64.tar.gz`<br>`ar4ycommander-debian12-aarch64.tar.gz` | Системы с библиотеками Debian 12 | x86-64, ARM64 |
-| <img src="docs/icons/linux.svg" width="20" height="20" alt="Linux" title="Linux"> **Source archive**<br>`ar4ycommander-0.3.7-source.tar.gz` | Сборка из исходников | Любая |
+| <img src="docs/icons/linux.svg" width="20" height="20" alt="Linux" title="Linux"> **Source archive**<br>`ar4ycommander-0.3.8-source.tar.gz` | Сборка из исходников | Любая |
 
 ### ⚡ Установочный скрипт
 
@@ -99,7 +99,7 @@
 | Manjaro, EndeavourOS и CachyOS | Пакет Arch | Проверяется выбор пакета по os-release |
 | Другие дистрибутивы | Flatpak при наличии совместимой среды выполнения | Установка Flatpak на Ubuntu, проверка ярлыка, запуск на X11 и Wayland |
 
-Чтобы увидеть выбранный пакет без установки, выполните `sh install.sh --version v0.3.7 --print-plan`. Флаг `--flatpak` выбирает Flatpak принудительно, `--download-only` сохраняет проверенный пакет в текущую папку. Для определения последней версии без `--version` нужен `curl`.
+Чтобы увидеть выбранный пакет без установки, выполните `sh install.sh --version v0.3.8 --print-plan`. Флаг `--flatpak` выбирает Flatpak принудительно, `--download-only` сохраняет проверенный пакет в текущую папку. Для определения последней версии без `--version` нужен `curl`.
 
 ### Обновление из приложения
 
@@ -118,28 +118,28 @@
 ### AppImage без установки Flatpak
 
 ```sh
-sh install.sh --appimage --version v0.3.7
-./ar4ycommander-0.3.7-$(uname -m).AppImage
+sh install.sh --appimage --version v0.3.8
+./ar4ycommander-0.3.8-$(uname -m).AppImage
 ```
 
 Скрипт сохраняет исполняемый файл в текущую папку без изменения системы и создания ярлыка. Поддерживаются x86_64 и aarch64. Образ собран на Debian 12 и использует системные GTK 4, libsecret и библиотеки X11. Для сетевых папок нужен GVfs с соответствующими модулями. Если FUSE недоступен, добавьте аргумент `--appimage-extract-and-run`. Для сборки после `make build` нужны curl и squashfs-tools. Запустите `sh packaging/build-appimage.sh`.
 
 ### Debian и Ubuntu: пакет `.deb`
 
-Для Ubuntu 24.04 и Linux Mint 22.x x86-64 возьмите пакет `ar4ycommander_0.3.7_amd64.deb` из релиза. Для Debian 12 x86-64 используется вариант `ar4ycommander_0.3.7_debian12_amd64.deb`. Для Ubuntu 24.04 и Debian 12 на ARM64 выберите соответствующий пакет с окончанием `_arm64.deb`.
+Для Ubuntu 24.04 и Linux Mint 22.x x86-64 возьмите пакет `ar4ycommander_0.3.8_amd64.deb` из релиза. Для Debian 12 x86-64 используется вариант `ar4ycommander_0.3.8_debian12_amd64.deb`. Для Ubuntu 24.04 и Debian 12 на ARM64 выберите соответствующий пакет с окончанием `_arm64.deb`.
 
 ```sh
-sudo apt install ./ar4ycommander_0.3.7_amd64.deb
+sudo apt install ./ar4ycommander_0.3.8_amd64.deb
 ```
 
 Установка и запуск проверены на Debian 12 и Ubuntu 24.04. Удаление: `sudo apt remove ar4ycommander`. Нативный пакет видит обычный `/` и работает с правами вошедшего пользователя.
 
 ### Arch Linux: пакет pacman
 
-На Arch Linux x86-64 скачайте `ar4ycommander-0.3.7-1-x86_64.pkg.tar.zst`. Для установки или обновления выполните:
+На Arch Linux x86-64 скачайте `ar4ycommander-0.3.8-1-x86_64.pkg.tar.zst`. Для установки или обновления выполните:
 
 ```sh
-sudo pacman -U ./ar4ycommander-0.3.7-1-x86_64.pkg.tar.zst
+sudo pacman -U ./ar4ycommander-0.3.8-1-x86_64.pkg.tar.zst
 ```
 
 На Arch ARM установочный скрипт выбирает Flatpak.
@@ -175,7 +175,7 @@ Flatpak-версии нужен доступ на чтение и запись �
 Затем скачайте исходники релиза и соберите приложение от обычного пользователя. Чтобы проверить ещё не опубликованные функции, выполняйте `make build` в рабочей копии вместо клонирования тега.
 
 ```sh
-git clone --branch v0.3.7 --single-branch https://github.com/ar4y-dru/Ar4yCommand.git
+git clone --branch v0.3.8 --single-branch https://github.com/ar4y-dru/Ar4yCommand.git
 cd Ar4yCommand
 make build
 ./target/release/ar4ycommander
@@ -393,7 +393,7 @@ flatpak run --talk-name=org.freedesktop.secrets com.ar4y.Ar4yCommander
 - При локальном перемещении между томами `F6` сначала создаёт копию, сохраняя владельца и группу, права, времена доступа и изменения, POSIX ACL, атрибуты `user.*`, жёсткие ссылки внутри переносимого дерева, комментарии и цветовые метки. Связи с именами за пределами дерева и системные метки безопасности не переносятся. Объекты с `setuid`/`setgid` или `security.capability` при межтомном перемещении отклоняются, исходник остаётся на месте. Если метаданные невозможно перенести или отправка в корзину недоступна, исходник также остаётся. При отмене до публикации конечной копии не будет; при отмене после публикации, но до отправки в корзину, остаются обе копии.
 - История отмены и повтора охватывает локальные копирование, перемещение, создание папки и переименование. Операции с заменой существующего объекта и межтомное перемещение `F6` в неё не записываются. Изменённый результат, пропавший объект или подменённая символическая ссылка безопасно отклоняют отмену или повтор; существующие файлы не заменяются. История не сохраняется после закрытия окна.
 - `F8` никогда не заменяет корзину безвозвратным удалением. Если системная корзина недоступна, будет показана ошибка.
-- Поддерживаются плагины поиска WDX для Linux и Lua; совместимости с ABI WCX, WLX и WFX пока нет. Это отдельная крупная задача, а не ограничение текущего менеджера источников.
+- Менеджер распознаёт и устанавливает плагины WDX, WCX, WLX и WFX. WDX обеспечивает поиск свойств, WCX — чтение и извлечение архивов. Для WLX и WFX реализованы изолированные ABI-worker'ы, но встроенная GTK4-панель просмотра WLX и полноценный интерфейс виртуальной файловой системы WFX пока отсутствуют.
 - Логика подключения SMB/Synology, повторного подключения, отмены ввода пароля и обработки недоступного NAS покрыта модульными тестами. Реальная проверка через GVfs выполняется только вручную opt-in-скриптом на доступном NAS и не входит в CI. Аппаратные ключи и токены KeePass остаются отдельной задачей.
 
 ## Проверки

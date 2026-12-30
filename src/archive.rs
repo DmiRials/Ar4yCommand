@@ -19,8 +19,10 @@ use crate::{
     file_commands::{Selected, regular},
     files::{self, DirectoryIdentity, FileIdentity},
     locations::{Entry, Kind as EntryKind, Listing, Location},
+    plugins::{self, PluginType},
+    wcx,
 };
-use native::{Format, Header, Kind, Library, Reader, Writer};
+use native::{Format, Header, Kind as NativeKind, Library, Reader, Writer};
 
 const MAX_ENTRIES: usize = 50_000;
 const MAX_NAME_BYTES: usize = 32 * 1024 * 1024;
@@ -31,7 +33,7 @@ fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
-pub fn supported(path: &Path) -> bool {
+fn has_libarchive_suffix(path: &Path) -> bool {
     let name = path.as_os_str().as_bytes();
     [
         ".zip", ".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz", ".tar.zst",
@@ -42,6 +44,16 @@ pub fn supported(path: &Path) -> bool {
         name.len() >= suffix.len()
             && name[name.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
     })
+}
+
+fn wcx_plugin_for(path: &Path) -> Option<PathBuf> {
+    plugins::enabled_plugin_paths(PluginType::Wcx)
+        .into_iter()
+        .find(|plugin| matches!(wcx::can_handle(plugin, path), Ok(Some(true))))
+}
+
+pub fn supported(path: &Path) -> bool {
+    has_libarchive_suffix(path) || wcx_plugin_for(path).is_some()
 }
 
 fn safe_path(path: &Path) -> io::Result<PathBuf> {
@@ -71,6 +83,33 @@ fn safe_path(path: &Path) -> io::Result<PathBuf> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Regular,
+    Directory,
+    Unsupported,
+}
+
+impl From<NativeKind> for Kind {
+    fn from(kind: NativeKind) -> Self {
+        match kind {
+            NativeKind::Regular => Self::Regular,
+            NativeKind::Directory => Self::Directory,
+            NativeKind::Unsupported => Self::Unsupported,
+        }
+    }
+}
+
+impl From<wcx::EntryKind> for Kind {
+    fn from(kind: wcx::EntryKind) -> Self {
+        match kind {
+            wcx::EntryKind::Regular => Self::Regular,
+            wcx::EntryKind::Directory => Self::Directory,
+            wcx::EntryKind::Unsupported => Self::Unsupported,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Item {
     kind: Kind,
     size: Option<u64>,
@@ -78,9 +117,16 @@ struct Item {
 }
 
 #[derive(Debug)]
+enum Backend {
+    Libarchive,
+    Wcx(PathBuf),
+}
+
+#[derive(Debug)]
 pub struct Index {
     path: PathBuf,
     identity: FileIdentity,
+    backend: Backend,
     entries: BTreeMap<PathBuf, Item>,
     gzip_checked: OnceLock<()>,
 }
@@ -113,50 +159,45 @@ fn open_reader<'a>(
     Reader::open(api, file)
 }
 
-impl Index {
-    pub fn open(path: PathBuf, identity: FileIdentity) -> io::Result<Arc<Self>> {
-        let api = Library::open()?;
-        let mut reader = open_reader(&api, &path, identity)?;
-        let mut entries = BTreeMap::<PathBuf, Item>::new();
-        let mut bytes = 0;
-        let mut count = 0;
-        while let Some(Header { name, kind, size }) = reader.next_header()? {
-            count += 1;
-            if count > MAX_ENTRIES {
-                return Err(invalid(crate::tr!("В архиве слишком много объектов.")));
+fn backend_error(error: String) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, error)
+}
+
+fn insert_entry(
+    entries: &mut BTreeMap<PathBuf, Item>,
+    bytes: &mut usize,
+    name: PathBuf,
+    kind: Kind,
+    size: Option<u64>,
+) -> io::Result<()> {
+    if let Some(old) = entries.get(&name) {
+        if old.explicit || kind != Kind::Directory {
+            return Err(invalid(crate::tr!(
+                "В архиве повторяется путь или конфликтуют типы объектов."
+            )));
+        }
+    } else {
+        *bytes += name.as_os_str().len();
+    }
+    entries.insert(
+        name.clone(),
+        Item {
+            kind,
+            size,
+            explicit: true,
+        },
+    );
+    for parent in name
+        .ancestors()
+        .skip(1)
+        .take_while(|path| !path.as_os_str().is_empty())
+    {
+        match entries.get(parent) {
+            Some(old) if old.kind != Kind::Directory => {
+                return Err(invalid(crate::tr!("В архиве конфликтуют типы объектов.")));
             }
-            let name = safe_path(&name)?;
-            if name.as_os_str().is_empty() {
-                if kind != Kind::Directory {
-                    return Err(invalid(crate::tr!("Недопустимая запись корня архива.")));
-                }
-                continue;
-            }
-            let entry = Item {
-                kind,
-                size,
-                explicit: true,
-            };
-            if let Some(old) = entries.insert(name.clone(), entry) {
-                if old.explicit || kind != Kind::Directory {
-                    return Err(invalid(crate::tr!(
-                        "В архиве повторяется путь или конфликтуют типы объектов."
-                    )));
-                }
-            } else {
-                bytes += name.as_os_str().len();
-            }
-            for parent in name
-                .ancestors()
-                .skip(1)
-                .take_while(|p| !p.as_os_str().is_empty())
-            {
-                if let Some(old) = entries.get(parent) {
-                    if old.kind != Kind::Directory {
-                        return Err(invalid(crate::tr!("В архиве конфликтуют типы объектов.")));
-                    }
-                    break;
-                }
+            Some(_) => {}
+            None => {
                 entries.insert(
                     parent.to_owned(),
                     Item {
@@ -165,17 +206,72 @@ impl Index {
                         explicit: false,
                     },
                 );
-                bytes += parent.as_os_str().len();
-            }
-            if entries.len() > MAX_ENTRIES || bytes > MAX_NAME_BYTES {
-                return Err(invalid(crate::tr!("Список объектов архива слишком велик.")));
+                *bytes += parent.as_os_str().len();
             }
         }
-        same_file(&reader.file, identity)?;
+    }
+    if entries.len() > MAX_ENTRIES || *bytes > MAX_NAME_BYTES {
+        return Err(invalid(crate::tr!("Список объектов архива слишком велик.")));
+    }
+    Ok(())
+}
+
+impl Index {
+    pub fn open(path: PathBuf, identity: FileIdentity) -> io::Result<Arc<Self>> {
+        identity.verify(&path)?;
+        let backend = wcx_plugin_for(&path)
+            .map(Backend::Wcx)
+            .unwrap_or(Backend::Libarchive);
+        let mut entries = BTreeMap::<PathBuf, Item>::new();
+        let mut bytes = 0;
+        let mut count = 0;
+        match &backend {
+            Backend::Wcx(plugin) => {
+                let listed = wcx::list(plugin, &path, &|| false).map_err(backend_error)?;
+                for entry in listed {
+                    count += 1;
+                    if count > MAX_ENTRIES {
+                        return Err(invalid(crate::tr!("В архиве слишком много объектов.")));
+                    }
+                    let name = safe_path(&entry.name)?;
+                    if name.as_os_str().is_empty() {
+                        return Err(invalid(crate::tr!("Недопустимая запись корня архива.")));
+                    }
+                    insert_entry(
+                        &mut entries,
+                        &mut bytes,
+                        name,
+                        Kind::from(entry.kind),
+                        entry.size,
+                    )?;
+                }
+            }
+            Backend::Libarchive => {
+                let api = Library::open()?;
+                let mut reader = open_reader(&api, &path, identity)?;
+                while let Some(Header { name, kind, size }) = reader.next_header()? {
+                    count += 1;
+                    if count > MAX_ENTRIES {
+                        return Err(invalid(crate::tr!("В архиве слишком много объектов.")));
+                    }
+                    let name = safe_path(&name)?;
+                    let kind = Kind::from(kind);
+                    if name.as_os_str().is_empty() {
+                        if kind != Kind::Directory {
+                            return Err(invalid(crate::tr!("Недопустимая запись корня архива.")));
+                        }
+                        continue;
+                    }
+                    insert_entry(&mut entries, &mut bytes, name, kind, size)?;
+                }
+                same_file(&reader.file, identity)?;
+            }
+        }
         identity.verify(&path)?;
         Ok(Arc::new(Self {
             path,
             identity,
+            backend,
             entries,
             gzip_checked: OnceLock::new(),
         }))
@@ -244,10 +340,23 @@ impl Index {
                 "Для просмотра выберите обычный файл в архиве."
             )));
         }
+        if let Backend::Wcx(plugin) = &self.backend {
+            self.identity.verify(&self.path)?;
+            let temporary = tempfile::Builder::new()
+                .prefix(".ar4y-wcx-preview-")
+                .tempdir()?;
+            let output = temporary.path().join("member");
+            wcx::extract(plugin, &self.path, path, &output, &|| false).map_err(backend_error)?;
+            self.identity.verify(&self.path)?;
+            let mut file = File::open(&output)?;
+            let mut buffer = Vec::new();
+            (&mut file).take(limit + 1).read_to_end(&mut buffer)?;
+            return Ok(buffer);
+        }
         let api = Library::open()?;
         let mut reader = open_reader(&api, &self.path, self.identity)?;
         while let Some(header) = reader.next_header()? {
-            if safe_path(&header.name)? == path && header.kind == Kind::Regular {
+            if safe_path(&header.name)? == path && Kind::from(header.kind) == Kind::Regular {
                 let mut buffer = Vec::new();
                 (&mut reader).take(limit + 1).read_to_end(&mut buffer)?;
                 same_file(&reader.file, self.identity)?;
@@ -268,6 +377,9 @@ impl Index {
         progress: &mut files::CopyProgress<'_>,
         record_stage: Option<&files::StageRecorder<'_>>,
     ) -> io::Result<tempfile::TempDir> {
+        if let Backend::Wcx(plugin) = &self.backend {
+            return self.stage_wcx(plugin, member, directory, cancel, record_stage);
+        }
         let all = member.as_os_str().is_empty();
         let folder = all
             || match self.entries.get(member).map(|entry| entry.kind) {
@@ -323,7 +435,7 @@ impl Index {
             let Ok(relative) = name.strip_prefix(member) else {
                 continue;
             };
-            if header.kind != Kind::Regular {
+            if Kind::from(header.kind) != Kind::Regular {
                 continue;
             }
             let path = if relative.as_os_str().is_empty() {
@@ -359,6 +471,111 @@ impl Index {
         interrupt(cancel)?;
         Ok(private)
     }
+
+    fn stage_wcx(
+        &self,
+        plugin: &Path,
+        member: &Path,
+        directory: &Path,
+        cancel: &dyn Fn() -> bool,
+        record_stage: Option<&files::StageRecorder<'_>>,
+    ) -> io::Result<tempfile::TempDir> {
+        let all = member.as_os_str().is_empty();
+        let folder = all
+            || match self.entries.get(member).map(|entry| entry.kind) {
+                Some(Kind::Directory) => true,
+                Some(Kind::Regular) => false,
+                _ => {
+                    return Err(invalid(crate::tr!(
+                        "Ссылки и специальные файлы из архивов не извлекаются."
+                    )));
+                }
+            };
+        self.identity.verify(&self.path)?;
+        let private = files::staging_dir(directory, ".ar4y-extract-", record_stage)?;
+        let item = private.path().join("item");
+        if folder {
+            make_private_dir(&item)?;
+        }
+        interrupt(cancel)?;
+        wcx::extract(plugin, &self.path, member, &item, cancel).map_err(backend_error)?;
+        interrupt(cancel)?;
+        validate_extracted_tree(&item, cancel)?;
+        self.identity.verify(&self.path)?;
+        Ok(private)
+    }
+}
+
+fn validate_extracted_tree(root: &Path, cancelled: &dyn Fn() -> bool) -> io::Result<()> {
+    let metadata = fs::symlink_metadata(root).map_err(|error| {
+        invalid(&crate::trf!(
+            "WCX-плагин не создал извлечённый объект: {error}",
+            error = error
+        ))
+    })?;
+    if metadata.file_type().is_symlink() || !(metadata.is_file() || metadata.is_dir()) {
+        return Err(invalid(crate::tr!(
+            "WCX-плагин создал недопустимый объект."
+        )));
+    }
+
+    let mut count = 0_usize;
+    let mut name_bytes = 0_usize;
+    let mut expanded = 0_u64;
+    let mut directories = Vec::new();
+    if metadata.is_file() {
+        count = 1;
+        expanded = metadata.len();
+        if expanded > MAX_EXPANDED {
+            return Err(invalid(crate::tr!(
+                "Архив превышает допустимый размер распаковки."
+            )));
+        }
+    } else {
+        directories.push(root.to_owned());
+    }
+
+    while let Some(directory) = directories.pop() {
+        interrupt(cancelled)?;
+        for entry in fs::read_dir(&directory)? {
+            interrupt(cancelled)?;
+            let entry = entry?;
+            let path = entry.path();
+            let relative = path
+                .strip_prefix(root)
+                .map_err(|_| invalid(crate::tr!("Недопустимый путь внутри архива.")))?;
+            let safe = safe_path(relative)?;
+            if safe != relative {
+                return Err(invalid(crate::tr!("Недопустимый путь внутри архива.")));
+            }
+            count += 1;
+            name_bytes = name_bytes.saturating_add(relative.as_os_str().len());
+            if count > MAX_ENTRIES || name_bytes > MAX_NAME_BYTES {
+                return Err(invalid(crate::tr!("Список объектов архива слишком велик.")));
+            }
+            let metadata = fs::symlink_metadata(&path)?;
+            if metadata.file_type().is_symlink() {
+                return Err(invalid(crate::tr!(
+                    "Ссылки и специальные файлы из архивов не извлекаются."
+                )));
+            }
+            if metadata.is_dir() {
+                directories.push(path);
+            } else if metadata.is_file() {
+                expanded = expanded
+                    .checked_add(metadata.len())
+                    .filter(|total| *total <= MAX_EXPANDED)
+                    .ok_or_else(|| {
+                        invalid(crate::tr!("Архив превышает допустимый размер распаковки."))
+                    })?;
+            } else {
+                return Err(invalid(crate::tr!(
+                    "WCX-плагин создал недопустимый объект."
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn make_private_dir(path: &Path) -> io::Result<()> {
@@ -438,6 +655,12 @@ fn verify_gzip(path: &Path, identity: FileIdentity, cancel: &dyn Fn() -> bool) -
 }
 
 pub fn verify(path: &Path, identity: FileIdentity) -> io::Result<()> {
+    if let Some(plugin) = wcx_plugin_for(path) {
+        identity.verify(path)?;
+        wcx::verify(&plugin, path, &|| false).map_err(backend_error)?;
+        identity.verify(path)?;
+        return Ok(());
+    }
     verify_gzip(path, identity, &|| false)?;
     let api = Library::open()?;
     let mut reader = open_reader(&api, path, identity)?;
@@ -449,7 +672,7 @@ pub fn verify(path: &Path, identity: FileIdentity) -> io::Result<()> {
         if count > MAX_ENTRIES {
             return Err(invalid(crate::tr!("В архиве слишком много объектов.")));
         }
-        if header.kind == Kind::Regular {
+        if Kind::from(header.kind) == Kind::Regular {
             total += transfer(
                 &mut reader,
                 &mut io::sink(),

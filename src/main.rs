@@ -5,13 +5,19 @@ mod files;
 mod i18n;
 mod locations;
 mod panel;
+mod plugin_encoding;
+mod plugin_loader;
+mod plugin_worker;
 mod plugins;
 mod preview;
 mod search;
 mod settings;
 mod theme;
+mod wcx;
 mod wdx;
+mod wfx;
 mod window;
+mod wlx;
 mod workspace;
 
 use gtk::{gdk, gio, glib, prelude::*};
@@ -24,6 +30,15 @@ fn main() -> glib::ExitCode {
         return glib::ExitCode::SUCCESS;
     }
     if wdx::maybe_run_worker() {
+        return glib::ExitCode::SUCCESS;
+    }
+    if wcx::maybe_run_worker() {
+        return glib::ExitCode::SUCCESS;
+    }
+    if wlx::maybe_run_worker() {
+        return glib::ExitCode::SUCCESS;
+    }
+    if wfx::maybe_run_worker() {
         return glib::ExitCode::SUCCESS;
     }
     let settings = settings::Settings::load();

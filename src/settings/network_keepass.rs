@@ -13,6 +13,7 @@ use rustix::fs::{Mode, OFlags};
 use zeroize::Zeroizing;
 
 use super::network_passwords::{Endpoint, NetworkCredential};
+use super::network_validation::{valid_identity, valid_identity_opt, valid_password};
 use crate::locations::RemoteUri;
 
 const GROUP_NAME: &str = "ar4yCommander";
@@ -533,18 +534,6 @@ fn update_entry(entry: &mut Entry, root_url: &str, credential: &NetworkCredentia
     if !entry.tags.iter().any(|tag| tag == "ar4yCommander") {
         entry.tags.push("ar4yCommander".into());
     }
-}
-
-fn valid_identity(value: &str) -> bool {
-    !value.is_empty() && value.len() <= 1024 && !value.chars().any(char::is_control)
-}
-
-fn valid_identity_opt(value: Option<&str>) -> bool {
-    value.is_none_or(valid_identity)
-}
-
-fn valid_password(password: &str) -> bool {
-    !password.is_empty() && password.len() <= 4096 && !password.contains('\0')
 }
 
 fn open_error() -> io::Error {

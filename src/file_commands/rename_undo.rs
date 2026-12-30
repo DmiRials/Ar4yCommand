@@ -49,16 +49,8 @@ impl Change {
     }
 
     fn open_parent(&self) -> io::Result<OwnedFd> {
-        let dir = rx::open(
-            self.parent(),
-            OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(|error| self.directory_error(error.into()))?;
-        self.directory
-            .verify_fd(&dir)
-            .map_err(|error| self.directory_error(error))?;
-        Ok(dir)
+        crate::files::open_directory_nofollow(self.parent(), self.directory)
+            .map_err(|error| self.directory_error(error))
     }
 
     fn directory_error(&self, error: io::Error) -> io::Error {
@@ -73,17 +65,11 @@ impl Change {
     }
 
     fn changed_error(&self) -> io::Error {
-        io::Error::other(crate::trf!(
-            "Объект «{}» изменился или больше недоступен.",
-            display(self.from.as_os_str())
-        ))
+        crate::files::changed_error(&self.from)
     }
 
     fn occupied_error(&self) -> io::Error {
-        io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            crate::trf!("Имя уже занято: {}", display(self.to.as_os_str())),
-        )
+        crate::files::occupied_error(&self.to)
     }
 
     fn check(&self) -> io::Result<()> {

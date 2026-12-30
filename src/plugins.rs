@@ -18,13 +18,61 @@ const MAX_CATALOG_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_PACKAGE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_SCAN_FILES: usize = 4096;
 const MAX_PLUGIN_DEPTH: usize = 8;
-const ALLOWED_EXTENSIONS: [&str; 3] = ["wdx", "so", "lua"];
+const WDX_EXTENSIONS: [&str; 3] = ["wdx", "so", "lua"];
+const WCX_EXTENSIONS: [&str; 2] = ["wcx", "so"];
+const WLX_EXTENSIONS: [&str; 3] = ["wlx", "wlx64", "so"];
+const WFX_EXTENSIONS: [&str; 3] = ["wfx", "wfx64", "so"];
+const PLUGIN_EXTENSIONS: [&str; 8] = ["wdx", "wcx", "wlx", "wlx64", "wfx", "wfx64", "so", "lua"];
 pub const MAX_SOURCES: usize = 16;
 pub const MAX_TRUSTED_PUBLIC_KEYS: usize = 32;
 
 const MAX_DEPENDENCIES: usize = 32;
 const REGISTRY_FILE: &str = ".registry.json";
 const REGISTRY_VERSION: u32 = 1;
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum PluginType {
+    #[default]
+    Wdx,
+    Wcx,
+    Wlx,
+    Wfx,
+}
+
+impl PluginType {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Wdx => "wdx",
+            Self::Wcx => "wcx",
+            Self::Wlx => "wlx",
+            Self::Wfx => "wfx",
+        }
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        if value.eq_ignore_ascii_case("wdx") {
+            Some(Self::Wdx)
+        } else if value.eq_ignore_ascii_case("wcx") {
+            Some(Self::Wcx)
+        } else if value.eq_ignore_ascii_case("wlx") {
+            Some(Self::Wlx)
+        } else if value.eq_ignore_ascii_case("wfx") {
+            Some(Self::Wfx)
+        } else {
+            None
+        }
+    }
+
+    fn extensions(self) -> &'static [&'static str] {
+        match self {
+            Self::Wdx => &WDX_EXTENSIONS,
+            Self::Wcx => &WCX_EXTENSIONS,
+            Self::Wlx => &WLX_EXTENSIONS,
+            Self::Wfx => &WFX_EXTENSIONS,
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PluginSource {
@@ -76,6 +124,10 @@ enum CatalogFile {
 }
 
 impl Plugin {
+    pub fn kind(&self) -> Option<PluginType> {
+        PluginType::parse(&self.plugin_type)
+    }
+
     fn is_archive(&self) -> bool {
         self.archive.unwrap_or_else(|| {
             let path = self.url.split(['?', '#']).next().unwrap_or(&self.url);
@@ -90,13 +142,13 @@ impl Plugin {
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        if self.plugin_type != "wdx" {
+        let Some(kind) = self.kind() else {
             return Err(crate::trf!(
-                "Плагин «{}» имеет неподдерживаемый тип «{}». Поддерживаются только WDX.",
+                "Плагин «{}» имеет неподдерживаемый тип «{}». Поддерживаются WDX, WCX, WLX и WFX.",
                 self.name,
                 self.plugin_type
             ));
-        }
+        };
         if !valid_id(&self.id) {
             return Err(crate::tr!(
                 "Идентификатор плагина должен состоять из латинских букв, цифр, точек, дефиса и подчёркивания."
@@ -138,6 +190,13 @@ impl Plugin {
             if sanitize_relative(entry).is_none() {
                 return Err(crate::tr!("Плагин содержит недопустимый путь внутри архива.").into());
             }
+            if !has_plugin_extension_for(Path::new(entry), kind) {
+                return Err(crate::trf!(
+                    "Файл плагина «{}» не соответствует типу {}.",
+                    entry,
+                    kind.as_str().to_ascii_uppercase()
+                ));
+            }
         }
         if self.dependencies.len() > MAX_DEPENDENCIES
             || self
@@ -167,8 +226,11 @@ impl Plugin {
     }
 
     fn download_name(&self) -> Result<String, String> {
+        let kind = self
+            .kind()
+            .ok_or_else(|| crate::tr!("Плагин имеет неподдерживаемый тип.").to_owned())?;
         if let Some(entry) = &self.entry {
-            if single_name(entry) && has_plugin_extension(Path::new(entry)) {
+            if single_name(entry) && has_plugin_extension_for(Path::new(entry), kind) {
                 return Ok(entry.to_owned());
             }
         }
@@ -176,7 +238,7 @@ impl Plugin {
         let name = Path::new(path)
             .file_name()
             .and_then(|name| name.to_str())
-            .filter(|name| single_name(name) && has_plugin_extension(Path::new(name)))
+            .filter(|name| single_name(name) && has_plugin_extension_for(Path::new(name), kind))
             .ok_or_else(|| {
                 crate::tr!(
                     "Не удалось определить имя файла плагина. Укажите поле entry в каталоге."
@@ -196,6 +258,8 @@ pub struct BackupVersion {
     pub installed_at: u64,
     #[serde(default)]
     pub dependencies: Vec<String>,
+    #[serde(default)]
+    pub plugin_type: PluginType,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -206,6 +270,8 @@ pub struct InstalledPlugin {
     pub source: String,
     pub sha256: String,
     pub entry: String,
+    #[serde(default)]
+    pub plugin_type: PluginType,
     #[serde(default)]
     pub dependencies: Vec<String>,
     pub enabled: bool,
@@ -328,9 +394,36 @@ fn single_name(value: &str) -> bool {
 }
 
 pub(crate) fn has_plugin_extension(path: &Path) -> bool {
+    has_plugin_extension_for(path, PluginType::Wdx)
+}
+
+pub(crate) fn has_plugin_extension_for(path: &Path, plugin_type: PluginType) -> bool {
     path.extension()
         .and_then(|value| value.to_str())
-        .is_some_and(|value| ALLOWED_EXTENSIONS.contains(&value.to_ascii_lowercase().as_str()))
+        .is_some_and(|value| {
+            plugin_type
+                .extensions()
+                .contains(&value.to_ascii_lowercase().as_str())
+        })
+}
+
+fn is_plugin_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|value| value.to_str())
+        .is_some_and(|value| PLUGIN_EXTENSIONS.contains(&value.to_ascii_lowercase().as_str()))
+}
+
+fn inferred_plugin_type(entry: &str) -> PluginType {
+    let extension = Path::new(entry)
+        .extension()
+        .and_then(|value| value.to_str())
+        .map(str::to_ascii_lowercase);
+    match extension.as_deref() {
+        Some("wcx") => PluginType::Wcx,
+        Some("wlx" | "wlx64") => PluginType::Wlx,
+        Some("wfx" | "wfx64") => PluginType::Wfx,
+        _ => PluginType::Wdx,
+    }
 }
 
 fn sanitize_relative(value: &str) -> Option<PathBuf> {
@@ -368,7 +461,7 @@ pub fn parse_catalog(text: &str) -> Result<Vec<Plugin>, String> {
         .take(256)
         .collect::<Vec<_>>();
     if total != 0 && plugins.is_empty() {
-        return Err(crate::tr!("В каталоге нет корректных WDX-плагинов.").into());
+        return Err(crate::tr!("В каталоге нет корректных WDX, WCX, WLX и WFX-плагинов.").into());
     }
     Ok(plugins)
 }
@@ -496,7 +589,7 @@ pub fn managed_plugin_path(id: &str) -> Result<Option<PathBuf>, String> {
         }
     }
     let mut files = Vec::new();
-    collect_plugin_files(&directory, &directory, 0, &mut files)?;
+    collect_plugin_files(&directory, &directory, 0, None, &mut files)?;
     files.sort();
     Ok(files
         .into_iter()
@@ -848,7 +941,12 @@ fn install_package_with(
     };
     let relative = locate_plugin(&staged_root, plugin)?;
     let installed_in_stage = staged_root.join(&relative);
-    if !valid_plugin_file(&installed_in_stage) {
+    if !valid_plugin_file(
+        &installed_in_stage,
+        plugin
+            .kind()
+            .ok_or_else(|| crate::tr!("Плагин имеет неподдерживаемый тип.").to_owned())?,
+    ) {
         return Err(crate::tr!("После установки файл плагина не найден.").into());
     }
     let previous_entry = registry
@@ -872,6 +970,7 @@ fn install_package_with(
                 directory: directory.clone(),
                 installed_at: entry.installed_at,
                 dependencies: entry.dependencies.clone(),
+                plugin_type: entry.plugin_type,
             })
             .unwrap_or_else(|| BackupVersion {
                 version: "unknown".into(),
@@ -880,6 +979,7 @@ fn install_package_with(
                 directory,
                 installed_at: 0,
                 dependencies: Vec::new(),
+                plugin_type: plugin.kind().unwrap_or_default(),
             })
     });
     let installed = InstalledPlugin {
@@ -889,6 +989,7 @@ fn install_package_with(
         source: source.to_owned(),
         sha256: plugin.sha256.to_ascii_lowercase(),
         entry: relative.to_string_lossy().into_owned(),
+        plugin_type: plugin.kind().unwrap_or_default(),
         dependencies: plugin.dependencies.clone(),
         enabled: true,
         installed_at: now_unix(),
@@ -917,11 +1018,14 @@ fn install_package_with(
 }
 
 fn locate_plugin(root: &Path, plugin: &Plugin) -> Result<PathBuf, String> {
+    let plugin_type = plugin
+        .kind()
+        .ok_or_else(|| crate::tr!("Плагин имеет неподдерживаемый тип.").to_owned())?;
     if let Some(entry) = &plugin.entry {
         let relative = sanitize_relative(entry)
             .ok_or_else(|| crate::tr!("Недопустимый путь плагина в каталоге.").to_owned())?;
         let candidate = root.join(&relative);
-        if valid_plugin_file(&candidate) {
+        if valid_plugin_file(&candidate, plugin_type) {
             return Ok(relative);
         }
         return Err(crate::trf!(
@@ -930,10 +1034,13 @@ fn locate_plugin(root: &Path, plugin: &Plugin) -> Result<PathBuf, String> {
         ));
     }
     let mut files = Vec::new();
-    collect_plugin_files(root, root, 0, &mut files)?;
+    collect_plugin_files(root, root, 0, Some(plugin_type), &mut files)?;
     files.sort();
     match files.len() {
-        0 => Err(crate::tr!("В архиве не найден файл .wdx, .so или .lua.").into()),
+        0 => Err(crate::tr!(
+            "В архиве не найден файл .wdx, .wcx, .wlx, .wlx64, .wfx, .wfx64, .so или .lua."
+        )
+        .into()),
         1 => Ok(files.remove(0)),
         count => Err(crate::trf!(
             "В архиве найдено несколько плагинов ({count}). Укажите нужный файл в поле entry.",
@@ -946,6 +1053,7 @@ fn collect_plugin_files(
     root: &Path,
     directory: &Path,
     depth: usize,
+    plugin_type: Option<PluginType>,
     files: &mut Vec<PathBuf>,
 ) -> Result<(), String> {
     if depth > MAX_PLUGIN_DEPTH || files.len() > MAX_SCAN_FILES {
@@ -966,8 +1074,13 @@ fn collect_plugin_files(
             .into());
         }
         if metadata.is_dir() {
-            collect_plugin_files(root, &path, depth + 1, files)?;
-        } else if metadata.is_file() && has_plugin_extension(&path) {
+            collect_plugin_files(root, &path, depth + 1, plugin_type, files)?;
+        } else if metadata.is_file()
+            && plugin_type.map_or_else(
+                || is_plugin_extension(&path),
+                |plugin_type| has_plugin_extension_for(&path, plugin_type),
+            )
+        {
             let relative = path
                 .strip_prefix(root)
                 .map_err(|_| crate::tr!("Недопустимый путь плагина в архиве.").to_owned())?
@@ -981,9 +1094,11 @@ fn collect_plugin_files(
     Ok(())
 }
 
-fn valid_plugin_file(path: &Path) -> bool {
+fn valid_plugin_file(path: &Path, plugin_type: PluginType) -> bool {
     fs::symlink_metadata(path).is_ok_and(|metadata| {
-        metadata.is_file() && !metadata.file_type().is_symlink() && has_plugin_extension(path)
+        metadata.is_file()
+            && !metadata.file_type().is_symlink()
+            && has_plugin_extension_for(path, plugin_type)
     })
 }
 
@@ -1090,6 +1205,14 @@ fn load_registry(root: &Path) -> Result<PluginRegistry, String> {
         let entry = sanitize_relative(&plugin.entry)
             .ok_or_else(|| crate::tr!("В реестре плагинов найден недопустимый путь.").to_owned())?;
         plugin.entry = entry.to_string_lossy().into_owned();
+        if plugin.plugin_type == PluginType::Wdx {
+            plugin.plugin_type = inferred_plugin_type(&plugin.entry);
+        }
+        if let Some(previous) = &mut plugin.previous {
+            if previous.plugin_type == PluginType::Wdx {
+                previous.plugin_type = inferred_plugin_type(&previous.entry);
+            }
+        }
         if !valid_id(&plugin.id) || !ids.insert(plugin.id.clone()) {
             return Err(crate::tr!("Реестр плагинов содержит недопустимые идентификаторы.").into());
         }
@@ -1142,7 +1265,7 @@ fn installed_plugin_path_in(root: &Path, installed: &InstalledPlugin) -> Result<
     let relative = sanitize_relative(&installed.entry)
         .ok_or_else(|| crate::tr!("В реестре плагинов найден недопустимый путь.").to_owned())?;
     let path = root.join(&installed.id).join(relative);
-    if !valid_plugin_file(&path) {
+    if !valid_plugin_file(&path, installed.plugin_type) {
         return Err(crate::tr!("Подключённый файл плагина не найден.").into());
     }
     Ok(path)
@@ -1309,6 +1432,7 @@ pub fn rollback(root: &Path, id: &str) -> Result<PathBuf, String> {
     restored.version = previous.version;
     restored.sha256 = previous.sha256;
     restored.entry = previous.entry;
+    restored.plugin_type = previous.plugin_type;
     restored.installed_at = previous.installed_at;
     restored.dependencies = previous.dependencies;
     restored.previous = Some(BackupVersion {
@@ -1318,6 +1442,7 @@ pub fn rollback(root: &Path, id: &str) -> Result<PathBuf, String> {
         directory: format!(".backup-{id}"),
         installed_at: current.installed_at,
         dependencies: current.dependencies,
+        plugin_type: current.plugin_type,
     });
     if let Err(error) = installed_plugin_path_in(root, &restored) {
         let _ = fs::rename(&current_dir, &rollback_dir);
@@ -1441,7 +1566,11 @@ pub fn sync_managed_wdx(settings: &crate::settings::Settings, root: &Path) {
         .filter(|path| !Path::new(path).starts_with(root))
         .collect::<Vec<_>>();
     if let Ok(registry) = load_registry(root) {
-        for plugin in registry.plugins.into_iter().filter(|plugin| plugin.enabled) {
+        for plugin in registry
+            .plugins
+            .into_iter()
+            .filter(|plugin| plugin.enabled && plugin.plugin_type == PluginType::Wdx)
+        {
             if let Ok(path) = installed_plugin_path_in(root, &plugin) {
                 let path = path.to_string_lossy().into_owned();
                 if !paths.contains(&path) {
@@ -1451,6 +1580,21 @@ pub fn sync_managed_wdx(settings: &crate::settings::Settings, root: &Path) {
         }
     }
     settings.set_wdx_plugins(&paths);
+}
+
+pub fn enabled_plugin_paths(plugin_type: PluginType) -> Vec<PathBuf> {
+    let Ok(root) = plugins_dir() else {
+        return Vec::new();
+    };
+    let Ok(registry) = load_registry(&root) else {
+        return Vec::new();
+    };
+    registry
+        .plugins
+        .into_iter()
+        .filter(|plugin| plugin.enabled && plugin.plugin_type == plugin_type)
+        .filter_map(|plugin| installed_plugin_path_in(&root, &plugin).ok())
+        .collect()
 }
 
 pub fn install_plan(
@@ -1594,6 +1738,150 @@ mod tests {
         for name in ["plugin.dll", "plugin.wdx.bak", "plugin"] {
             assert!(!has_plugin_extension(Path::new(name)), "{name}");
         }
+        for (plugin_type, names) in [
+            (
+                PluginType::Wcx,
+                &["plugin.wcx", "plugin.WCX", "plugin.so"][..],
+            ),
+            (
+                PluginType::Wlx,
+                &["plugin.wlx", "plugin.WLX64", "plugin.so"][..],
+            ),
+            (
+                PluginType::Wfx,
+                &["plugin.wfx", "plugin.WFX64", "plugin.so"][..],
+            ),
+        ] {
+            for name in names {
+                assert!(
+                    has_plugin_extension_for(Path::new(name), plugin_type),
+                    "{plugin_type:?}: {name}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn catalog_accepts_supported_types_and_enforces_type_specific_extensions() {
+        for (plugin_type, extension, expected) in [
+            ("wcx", "wcx", PluginType::Wcx),
+            ("wlx", "wlx64", PluginType::Wlx),
+            ("wfx", "wfx64", PluginType::Wfx),
+        ] {
+            let catalog = serde_json::json!({
+                "plugins": [{
+                    "id": "plugin",
+                    "name": "Plugin",
+                    "version": "1.0.0",
+                    "type": plugin_type,
+                    "url": format!("https://example.org/plugin.{extension}"),
+                    "sha256": "b".repeat(64)
+                }]
+            });
+            let parsed = plugin(catalog).unwrap();
+            assert_eq!(parsed.len(), 1);
+            assert_eq!(parsed[0].kind(), Some(expected));
+        }
+
+        for (plugin_type, entry) in [
+            ("wcx", "plugin.lua"),
+            ("wdx", "plugin.wcx"),
+            ("wlx", "plugin.wfx"),
+            ("wfx", "plugin.wlx64"),
+        ] {
+            let invalid = serde_json::json!({
+                "plugins": [{
+                    "id": "bad",
+                    "name": "Bad",
+                    "version": "1.0.0",
+                    "type": plugin_type,
+                    "url": "https://example.org/plugin.bin",
+                    "sha256": "c".repeat(64),
+                    "entry": entry
+                }]
+            });
+            assert!(plugin(invalid).is_err(), "{plugin_type}: {entry}");
+        }
+    }
+
+    #[test]
+    fn legacy_registry_infers_extended_types_from_entry() -> Result<(), String> {
+        let root = tempfile::tempdir()
+            .map_err(|error| error.to_string())?
+            .keep();
+        let entries = [
+            ("sevenzip", "sevenzip.wcx", PluginType::Wcx),
+            ("fileinfo", "fileinfo.wlx64", PluginType::Wlx),
+            ("gvfs", "gvfs.wfx", PluginType::Wfx),
+        ];
+        for (id, entry, _) in entries {
+            fs::create_dir(root.join(id)).map_err(|error| error.to_string())?;
+            fs::write(root.join(id).join(entry), b"plugin").map_err(|error| error.to_string())?;
+        }
+        let plugins = entries
+            .iter()
+            .map(|(id, entry, _)| {
+                serde_json::json!({
+                    "id": id,
+                    "name": id,
+                    "version": "1.0.0",
+                    "source": "https://example.org/catalog.json",
+                    "sha256": "a".repeat(64),
+                    "entry": entry,
+                    "enabled": true,
+                    "installed_at": 1
+                })
+            })
+            .collect::<Vec<_>>();
+        fs::write(
+            registry_path(&root),
+            serde_json::json!({
+                "version": REGISTRY_VERSION,
+                "plugins": plugins
+            })
+            .to_string(),
+        )
+        .map_err(|error| error.to_string())?;
+
+        let registry = load_registry(&root)?;
+        for (id, _, expected) in entries {
+            let plugin = registry
+                .plugins
+                .iter()
+                .find(|plugin| plugin.id == id)
+                .expect("migrated plugin");
+            assert_eq!(plugin.plugin_type, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn managed_wdx_sync_ignores_enabled_wcx() -> Result<(), String> {
+        let root = tempfile::tempdir()
+            .map_err(|error| error.to_string())?
+            .keep();
+        for (directory, entry) in [("exif", "exif.wdx"), ("sevenzip", "sevenzip.wcx")] {
+            fs::create_dir(root.join(directory)).map_err(|error| error.to_string())?;
+            fs::write(root.join(directory).join(entry), b"plugin")
+                .map_err(|error| error.to_string())?;
+        }
+        let registry = PluginRegistry {
+            version: REGISTRY_VERSION,
+            plugins: vec![
+                installed_fixture("exif", "exif.wdx", PluginType::Wdx),
+                installed_fixture("sevenzip", "sevenzip.wcx", PluginType::Wcx),
+            ],
+        };
+        save_registry(&root, &registry)?;
+        let settings = crate::settings::Settings::load();
+        settings.set_wdx_plugins(&[]);
+
+        sync_managed_wdx(&settings, &root);
+
+        let paths = settings.wdx_plugins();
+        assert!(paths.iter().any(|path| path.ends_with("exif.wdx")));
+        assert!(!paths.iter().any(|path| path.ends_with("sevenzip.wcx")));
+        Ok(())
     }
 
     fn catalog_plugin(id: &str, version: &str, dependencies: &[&str]) -> Plugin {
@@ -1612,6 +1900,22 @@ mod tests {
         parse_catalog(&serde_json::json!({ "plugins": [value] }).to_string())
             .unwrap()
             .remove(0)
+    }
+
+    fn installed_fixture(id: &str, entry: &str, plugin_type: PluginType) -> InstalledPlugin {
+        InstalledPlugin {
+            id: id.into(),
+            name: id.into(),
+            version: "1.0.0".into(),
+            source: "https://example.org/catalog.json".into(),
+            sha256: "a".repeat(64),
+            entry: entry.into(),
+            plugin_type,
+            dependencies: Vec::new(),
+            enabled: true,
+            installed_at: 1,
+            previous: None,
+        }
     }
 
     fn package_fixture(
@@ -1829,6 +2133,7 @@ mod tests {
             source: "https://example.org/catalog.json".into(),
             sha256: current.sha256.clone(),
             entry: "exif.wdx".into(),
+            plugin_type: PluginType::Wdx,
             dependencies: Vec::new(),
             enabled: true,
             installed_at: 1,
@@ -1864,6 +2169,7 @@ mod tests {
                 source: "https://example.org/catalog.json".into(),
                 sha256: "b".repeat(64),
                 entry: "new.wdx".into(),
+                plugin_type: PluginType::Wdx,
                 dependencies: Vec::new(),
                 enabled: true,
                 installed_at: 20,
@@ -1871,6 +2177,7 @@ mod tests {
                     version: "1.0.0".into(),
                     sha256: "a".repeat(64),
                     entry: "old.wdx".into(),
+                    plugin_type: PluginType::Wdx,
                     directory: ".backup-exif".into(),
                     installed_at: 10,
                     dependencies: Vec::new(),
@@ -1987,6 +2294,7 @@ mod tests {
                     source: "https://example.org/catalog.json".into(),
                     sha256: "a".repeat(64),
                     entry: "leaf.wdx".into(),
+                    plugin_type: PluginType::Wdx,
                     dependencies: Vec::new(),
                     enabled: true,
                     installed_at: 10,
@@ -1999,6 +2307,7 @@ mod tests {
                     source: "https://example.org/catalog.json".into(),
                     sha256: "b".repeat(64),
                     entry: "top.wdx".into(),
+                    plugin_type: PluginType::Wdx,
                     dependencies: vec!["leaf".into()],
                     enabled: true,
                     installed_at: 20,
@@ -2036,6 +2345,7 @@ mod tests {
                     source: "https://example.org/catalog.json".into(),
                     sha256: "a".repeat(64),
                     entry: "leaf.wdx".into(),
+                    plugin_type: PluginType::Wdx,
                     dependencies: Vec::new(),
                     enabled: true,
                     installed_at: 10,
@@ -2048,6 +2358,7 @@ mod tests {
                     source: "https://example.org/catalog.json".into(),
                     sha256: "b".repeat(64),
                     entry: "top.wdx".into(),
+                    plugin_type: PluginType::Wdx,
                     dependencies: vec!["leaf".into()],
                     enabled: true,
                     installed_at: 20,
@@ -2172,6 +2483,7 @@ mod tests {
                 source: "https://example.org/catalog.json".into(),
                 sha256: "a".repeat(64),
                 entry: "exif.wdx".into(),
+                plugin_type: PluginType::Wdx,
                 dependencies: Vec::new(),
                 enabled: true,
                 installed_at: 10,

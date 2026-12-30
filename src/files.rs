@@ -4,7 +4,7 @@ use std::{
     ffi::OsStr,
     fs, io,
     os::{
-        fd::AsFd,
+        fd::{AsFd, OwnedFd},
         unix::{ffi::OsStrExt, fs::MetadataExt},
     },
     path::{Path, PathBuf},
@@ -146,6 +146,33 @@ pub fn display(value: &OsStr) -> String {
         }
     }
     label
+}
+
+pub(crate) fn open_directory_nofollow(
+    path: &Path,
+    identity: DirectoryIdentity,
+) -> io::Result<OwnedFd> {
+    let fd = rx::open(
+        path,
+        rx::OFlags::PATH | rx::OFlags::DIRECTORY | rx::OFlags::NOFOLLOW | rx::OFlags::CLOEXEC,
+        rx::Mode::empty(),
+    )?;
+    identity.verify_fd(&fd)?;
+    Ok(fd)
+}
+
+pub(crate) fn changed_error(path: &Path) -> io::Error {
+    io::Error::other(crate::trf!(
+        "Объект «{}» изменился или больше недоступен.",
+        display(path.as_os_str())
+    ))
+}
+
+pub(crate) fn occupied_error(path: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        crate::trf!("Имя уже занято: {}", display(path.as_os_str())),
+    )
 }
 
 pub fn scan(path: &Path, show_hidden: bool) -> io::Result<Listing> {

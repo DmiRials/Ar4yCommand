@@ -63,6 +63,12 @@ use jobs::{
 pub use shell::build;
 use shell::style_menu;
 
+pub(crate) fn clear_box(container: &gtk::Box) {
+    while let Some(child) = container.first_child() {
+        container.remove(&child);
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Action {
     View,

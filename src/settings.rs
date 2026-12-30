@@ -9,6 +9,7 @@ use gtk::{gio, glib};
 mod backup;
 pub(crate) mod network_keepass;
 mod network_passwords;
+mod network_validation;
 pub use backup::{EncryptedBackup, SettingsBackup};
 pub use network_passwords::{
     NetworkCredential, PasswordScope, SavedPassword, lookup_system_password, restore_passwords,

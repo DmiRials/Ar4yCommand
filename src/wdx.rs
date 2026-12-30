@@ -1,6 +1,6 @@
 use std::{
     cmp::Ordering as Comparison,
-    ffi::{CStr, CString, OsStr, c_char, c_int, c_void},
+    ffi::{CString, OsStr, c_char, c_int, c_void},
     io::{self, Read},
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
@@ -11,6 +11,8 @@ use std::{
 };
 
 use rustix::fs::{OFlags, fcntl_setfl};
+
+use crate::plugin_loader::Library;
 
 const TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_VALUE_REPLY: usize = 8192;
@@ -309,38 +311,23 @@ pub fn maybe_run_worker() -> bool {
     true
 }
 
-#[link(name = "dl")]
-unsafe extern "C" {
-    fn dlopen(name: *const c_char, flags: c_int) -> *mut c_void;
-    fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
-    fn dlerror() -> *const c_char;
-}
-
 fn native_value(plugin: &OsStr, field: &OsStr, file: Option<&OsStr>) -> Result<String, String> {
     type GetField = unsafe extern "C" fn(c_int, *mut c_char, *mut c_char, c_int) -> c_int;
     type GetValue =
         unsafe extern "C" fn(*mut c_char, c_int, c_int, *mut c_void, c_int, c_int) -> c_int;
     let c_string =
         |value: &OsStr| CString::new(value.as_bytes()).map_err(|error| error.to_string());
-    let plugin = c_string(plugin)?;
-    // This worker owns the library until exit. The two exports use the Linux WDX C ABI.
+    let library = Library::open(
+        Path::new(plugin),
+        crate::tr!("Не удалось открыть WDX-плагин."),
+    )?;
     unsafe {
-        let handle = dlopen(plugin.as_ptr(), 2); // RTLD_NOW
-        if handle.is_null() {
-            let error = dlerror();
-            return Err(if error.is_null() {
-                "Не удалось открыть WDX-плагин.".into()
-            } else {
-                CStr::from_ptr(error).to_string_lossy().into_owned()
-            });
-        }
-        let get_field = dlsym(handle, c"ContentGetSupportedField".as_ptr());
-        let get_value = dlsym(handle, c"ContentGetValue".as_ptr());
-        if get_field.is_null() || get_value.is_null() {
-            return Err("В библиотеке отсутствуют функции WDX.".into());
-        }
-        let get_field: GetField = std::mem::transmute(get_field);
-        let get_value: GetValue = std::mem::transmute(get_value);
+        let get_field = library
+            .symbol::<GetField>(c"ContentGetSupportedField")
+            .ok_or_else(|| "В библиотеке отсутствуют функции WDX.".to_owned())?;
+        let get_value = library
+            .symbol::<GetValue>(c"ContentGetValue")
+            .ok_or_else(|| "В библиотеке отсутствуют функции WDX.".to_owned())?;
         let mut fields = String::new();
         for index in 0..512 {
             let mut name = [0u8; 1024];

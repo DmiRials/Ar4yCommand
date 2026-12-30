@@ -7,8 +7,8 @@ use std::{
 
 use gtk::{gio, glib, pango, prelude::*};
 
-use super::{Commander, path_label};
-use crate::plugins::{self, InstalledPlugin, Plugin, PluginSource, UpdateStatus};
+use super::{Commander, clear_box, path_label};
+use crate::plugins::{self, InstalledPlugin, Plugin, PluginSource, PluginType, UpdateStatus};
 
 #[derive(Clone)]
 struct CatalogEntry {
@@ -53,7 +53,7 @@ pub(super) fn open(state: &Rc<Commander>) {
 
     let warning = gtk::Label::builder()
         .label(crate::tr!(
-            "Плагины WDX выполняются с правами пользователя. Устанавливайте только доверенные пакеты из проверенных источников. Каждый пакет проверяется по SHA-256, но контрольная сумма подтверждает целостность, а не безопасность."
+            "Плагины WDX, WCX, WLX и WFX выполняются с правами пользователя и не изолированы. Устанавливайте только доверенные пакеты из проверенных источников. Каждый пакет проверяется по SHA-256, но контрольная сумма подтверждает целостность, а не безопасность."
         ))
         .wrap(true)
         .xalign(0.0)
@@ -160,7 +160,7 @@ pub(super) fn open(state: &Rc<Commander>) {
 
     let catalog_header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     let catalog_heading = gtk::Label::builder()
-        .label(crate::tr!("Доступные WDX-плагины"))
+        .label(crate::tr!("Доступные плагины WDX, WCX, WLX и WFX"))
         .xalign(0.0)
         .hexpand(true)
         .build();
@@ -566,7 +566,9 @@ fn render_catalog(ui: &Rc<PluginDialogUi>, state: &Rc<Commander>) {
     let entries = ui.entries.borrow().clone();
     if entries.is_empty() {
         let empty = gtk::Label::builder()
-            .label(crate::tr!("Подходящие WDX-плагины не найдены."))
+            .label(crate::tr!(
+                "Подходящие плагины WDX, WCX, WLX и WFX не найдены."
+            ))
             .xalign(0.0)
             .margin_top(16)
             .build();
@@ -606,8 +608,13 @@ fn plugin_row(
         .wrap(true)
         .build();
     title.add_css_class("heading");
+    let plugin_type = entry.plugin.kind().map_or_else(
+        || entry.plugin.plugin_type.to_ascii_uppercase(),
+        |kind| kind.as_str().to_ascii_uppercase(),
+    );
     let version = gtk::Label::new(Some(&format!(
-        "WDX {} · {}",
+        "{} {} · {}",
+        plugin_type,
         entry.plugin.version,
         if entry.plugin.archive.unwrap_or(false) {
             crate::tr!("архив")
@@ -684,9 +691,9 @@ fn plugin_row(
         .flatten()
         .is_some();
     let installed_plugin = by_id.get(entry.plugin.id.as_str()).copied();
-    let configured = managed_dir
-        .as_deref()
-        .is_some_and(|directory| configured_under(&state.preferences.settings, directory));
+    let configured = managed_dir.as_deref().is_some_and(|directory| {
+        configured_under(&state.preferences.settings, directory, entry.plugin.kind())
+    });
     let update = plugins::update_status(installed_plugin, &entry.plugin);
     let status_text = match update {
         UpdateStatus::Available => crate::trf!(
@@ -990,15 +997,20 @@ fn managed_directory(plugin: &Plugin) -> Option<PathBuf> {
         .map(|root| root.join(&plugin.id))
 }
 
-fn configured_under(settings: &crate::settings::Settings, directory: &Path) -> bool {
-    settings
-        .wdx_plugins()
-        .iter()
-        .any(|path| Path::new(path).starts_with(directory))
-}
-
-fn clear_box(container: &gtk::Box) {
-    while let Some(child) = container.first_child() {
-        container.remove(&child);
-    }
+fn configured_under(
+    settings: &crate::settings::Settings,
+    directory: &Path,
+    plugin_type: Option<PluginType>,
+) -> bool {
+    let configured_in_settings = plugin_type == Some(PluginType::Wdx)
+        && settings
+            .wdx_plugins()
+            .iter()
+            .any(|path| Path::new(path).starts_with(directory));
+    configured_in_settings
+        || plugin_type.is_some_and(|plugin_type| {
+            plugins::enabled_plugin_paths(plugin_type)
+                .iter()
+                .any(|path| path.starts_with(directory))
+        })
 }

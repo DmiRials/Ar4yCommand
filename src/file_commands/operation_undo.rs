@@ -35,14 +35,7 @@ impl MoveStep {
         path: &std::path::Path,
         identity: crate::files::DirectoryIdentity,
     ) -> std::io::Result<std::os::fd::OwnedFd> {
-        use rustix::fs::{Mode, OFlags};
-        let fd = rustix::fs::open(
-            path,
-            OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )?;
-        identity.verify_fd(&fd)?;
-        Ok(fd)
+        crate::files::open_directory_nofollow(path, identity)
     }
 
     fn open_parents(&self) -> std::io::Result<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)> {
@@ -55,20 +48,11 @@ impl MoveStep {
     }
 
     fn changed_error(&self) -> std::io::Error {
-        std::io::Error::other(crate::trf!(
-            "Объект «{}» изменился или больше недоступен.",
-            crate::files::display(self.from.as_os_str())
-        ))
+        crate::files::changed_error(&self.from)
     }
 
     fn occupied_error(&self) -> std::io::Error {
-        std::io::Error::new(
-            std::io::ErrorKind::AlreadyExists,
-            crate::trf!(
-                "Имя уже занято: {}",
-                crate::files::display(self.to.as_os_str())
-            ),
-        )
+        crate::files::occupied_error(&self.to)
     }
 
     fn check_open(

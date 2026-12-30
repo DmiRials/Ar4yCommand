@@ -473,7 +473,10 @@ fn show(state: &Rc<Commander>, row: Option<u32>, anchor: gdk::Rectangle, single:
                 crate::tr!("Упаковать…"),
                 file_menu::Command::Pack,
             );
-            if target.as_ref().is_some_and(|path| is_archive(path)) {
+            if target
+                .as_ref()
+                .is_some_and(|path| crate::archive::supported(path))
+            {
                 if !multiple {
                     add_command(
                         &mut menu,
@@ -651,15 +654,6 @@ fn add_command(
     menu.with_state(section, label, None, state, move |state| {
         file_menu::activate(state, command)
     });
-}
-
-fn is_archive(path: &Path) -> bool {
-    let label = path_label(path).to_ascii_lowercase();
-    [
-        ".zip", ".tar", ".gz", ".tgz", ".bz2", ".tbz2", ".xz", ".txz", ".7z", ".rar",
-    ]
-    .iter()
-    .any(|suffix| label.ends_with(suffix))
 }
 
 fn as_file(location: &Location) -> gio::File {

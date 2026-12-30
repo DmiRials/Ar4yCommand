@@ -13,21 +13,21 @@
 </p>
 
 ar4yCommander combines fast keyboard-driven file management with archives, a built-in
-terminal, search, WDX plugins, SMB/SFTP/FTP/WebDAV/NFS/AFP network locations, and
+terminal, search, WDX/WCX/WLX/WFX plugins, SMB/SFTP/FTP/WebDAV/NFS/AFP network locations, and
 desktop integration. At startup, the left panel opens the current working directory
 and the right panel opens your home directory.
 
 The project is distributed under the [MIT License](LICENSE). Third-party components
 remain under their respective licenses.
 
-## What's new in v0.3.7
+## What's new in v0.3.8
 
-- WDX plugin handling is fixed: `.wdx`, `.so`, and `.lua` extensions are
-  recognized case-insensitively, WDX no-match and error codes return an empty
-  value instead of failing, and plugin removal is rolled back if the registry
-  cannot be saved.
-- Settings-save errors are now shown in the UI when a plugin is enabled, disabled,
-  or rolled back.
+- WCX, WLX, and WFX plugin support was added: the manager recognizes and installs
+  all four plugin types, WCX handles supported archive listing and extraction, and
+  WLX/WFX plugins run in isolated ABI workers.
+- Shared plugin loading, encoding, worker, and network-validation code was moved
+  into dedicated modules; duplicate implementations were removed and regression
+  coverage was expanded.
 
 ## Screenshots
 
@@ -77,7 +77,8 @@ guidelines are in [docs/screenshots/README.md](docs/screenshots/README.md).
 
 ### Plugins, localization, and interface
 
-- WDX plugins for Linux (`.wdx`/`.so`) and Double Commander Lua plugins (`.lua`).
+- WDX, WCX, WLX, and WFX plugins for Linux, including Double Commander Lua WDX
+  plugins (`.lua`).
 - Up to 16 HTTPS JSON catalog sources, SHA-256 allowlists, pinned Ed25519 keys,
   signature verification before extraction, atomic rollback, and plugin
   enable/disable/update/remove actions.
@@ -103,17 +104,17 @@ and selects the correct asset automatically.
 
 | Package | Distributions | Architecture |
 | --- | --- | --- |
-| <img src="docs/icons/ubuntu.svg" width="20" height="20" alt="Ubuntu" title="Ubuntu"> <img src="docs/icons/linuxmint.svg" width="20" height="20" alt="Linux Mint" title="Linux Mint"> <img src="docs/icons/debian.svg" width="20" height="20" alt="Debian" title="Debian"> <img src="docs/icons/popos.svg" width="20" height="20" alt="Pop!_OS" title="Pop!_OS"> <img src="docs/icons/zorin.svg" width="20" height="20" alt="Zorin OS" title="Zorin OS"> **DEB · Ubuntu 24.04 / Debian 13**<br>`ar4ycommander_0.3.7_amd64.deb`<br>`ar4ycommander_0.3.7_arm64.deb` | Ubuntu 24.04, Linux Mint 22.x, Debian 13, LMDE 7, Pop!_OS 24.04, Zorin OS 18.x | x86-64, ARM64 |
-| <img src="docs/icons/debian.svg" width="20" height="20" alt="Debian" title="Debian"> <img src="docs/icons/ubuntu.svg" width="20" height="20" alt="Ubuntu" title="Ubuntu"> <img src="docs/icons/linuxmint.svg" width="20" height="20" alt="Linux Mint" title="Linux Mint"> **DEB · Debian 12 ABI**<br>`ar4ycommander_0.3.7_debian12_amd64.deb`<br>`ar4ycommander_0.3.7_debian12_arm64.deb` | Debian 12, Ubuntu 22.04, Linux Mint 21.x, LMDE 6 | x86-64, ARM64 |
-| <img src="docs/icons/fedora.svg" width="20" height="20" alt="Fedora" title="Fedora"> **RPM · Fedora 44**<br>`ar4ycommander-0.3.7-1.fc44.x86_64.rpm`<br>`ar4ycommander-0.3.7-1.fc44.aarch64.rpm` | Fedora 44 | x86-64, ARM64 |
-| <img src="docs/icons/opensuse.svg" width="20" height="20" alt="openSUSE" title="openSUSE"> **RPM · openSUSE Leap 16**<br>`ar4ycommander-0.3.7-1.opensuse.leap.x86_64.rpm` | openSUSE Leap 16.0 | x86-64 |
-| <img src="docs/icons/opensuse.svg" width="20" height="20" alt="openSUSE" title="openSUSE"> **RPM · openSUSE Tumbleweed**<br>`ar4ycommander-0.3.7-1.opensuse.tumbleweed.x86_64.rpm` | openSUSE Tumbleweed | x86-64 |
-| <img src="docs/icons/archlinux.svg" width="20" height="20" alt="Arch Linux" title="Arch Linux"> <img src="docs/icons/manjaro.svg" width="20" height="20" alt="Manjaro" title="Manjaro"> <img src="docs/icons/endeavouros.svg" width="20" height="20" alt="EndeavourOS" title="EndeavourOS"> <img src="docs/icons/cachyos.svg" width="20" height="20" alt="CachyOS" title="CachyOS"> **Pacman**<br>`ar4ycommander-0.3.7-1-x86_64.pkg.tar.zst` | Arch Linux, Manjaro, EndeavourOS, CachyOS | x86-64 |
+| <img src="docs/icons/ubuntu.svg" width="20" height="20" alt="Ubuntu" title="Ubuntu"> <img src="docs/icons/linuxmint.svg" width="20" height="20" alt="Linux Mint" title="Linux Mint"> <img src="docs/icons/debian.svg" width="20" height="20" alt="Debian" title="Debian"> <img src="docs/icons/popos.svg" width="20" height="20" alt="Pop!_OS" title="Pop!_OS"> <img src="docs/icons/zorin.svg" width="20" height="20" alt="Zorin OS" title="Zorin OS"> **DEB · Ubuntu 24.04 / Debian 13**<br>`ar4ycommander_0.3.8_amd64.deb`<br>`ar4ycommander_0.3.8_arm64.deb` | Ubuntu 24.04, Linux Mint 22.x, Debian 13, LMDE 7, Pop!_OS 24.04, Zorin OS 18.x | x86-64, ARM64 |
+| <img src="docs/icons/debian.svg" width="20" height="20" alt="Debian" title="Debian"> <img src="docs/icons/ubuntu.svg" width="20" height="20" alt="Ubuntu" title="Ubuntu"> <img src="docs/icons/linuxmint.svg" width="20" height="20" alt="Linux Mint" title="Linux Mint"> **DEB · Debian 12 ABI**<br>`ar4ycommander_0.3.8_debian12_amd64.deb`<br>`ar4ycommander_0.3.8_debian12_arm64.deb` | Debian 12, Ubuntu 22.04, Linux Mint 21.x, LMDE 6 | x86-64, ARM64 |
+| <img src="docs/icons/fedora.svg" width="20" height="20" alt="Fedora" title="Fedora"> **RPM · Fedora 44**<br>`ar4ycommander-0.3.8-1.fc44.x86_64.rpm`<br>`ar4ycommander-0.3.8-1.fc44.aarch64.rpm` | Fedora 44 | x86-64, ARM64 |
+| <img src="docs/icons/opensuse.svg" width="20" height="20" alt="openSUSE" title="openSUSE"> **RPM · openSUSE Leap 16**<br>`ar4ycommander-0.3.8-1.opensuse.leap.x86_64.rpm` | openSUSE Leap 16.0 | x86-64 |
+| <img src="docs/icons/opensuse.svg" width="20" height="20" alt="openSUSE" title="openSUSE"> **RPM · openSUSE Tumbleweed**<br>`ar4ycommander-0.3.8-1.opensuse.tumbleweed.x86_64.rpm` | openSUSE Tumbleweed | x86-64 |
+| <img src="docs/icons/archlinux.svg" width="20" height="20" alt="Arch Linux" title="Arch Linux"> <img src="docs/icons/manjaro.svg" width="20" height="20" alt="Manjaro" title="Manjaro"> <img src="docs/icons/endeavouros.svg" width="20" height="20" alt="EndeavourOS" title="EndeavourOS"> <img src="docs/icons/cachyos.svg" width="20" height="20" alt="CachyOS" title="CachyOS"> **Pacman**<br>`ar4ycommander-0.3.8-1-x86_64.pkg.tar.zst` | Arch Linux, Manjaro, EndeavourOS, CachyOS | x86-64 |
 | <img src="docs/icons/flatpak.svg" width="20" height="20" alt="Flatpak" title="Flatpak"> <img src="docs/icons/linux.svg" width="20" height="20" alt="Linux" title="Linux"> **Flatpak bundle**<br>`com.ar4y.Ar4yCommander-x86_64.flatpak`<br>`com.ar4y.Ar4yCommander-aarch64.flatpak` | Distributions with Flatpak | x86-64, ARM64 |
-| <img src="docs/icons/appimage.svg" width="20" height="20" alt="AppImage" title="AppImage"> <img src="docs/icons/linux.svg" width="20" height="20" alt="Linux" title="Linux"> **AppImage**<br>`ar4ycommander-0.3.7-x86_64.AppImage`<br>`ar4ycommander-0.3.7-aarch64.AppImage` | Distributions with FUSE or `--appimage-extract-and-run` | x86-64, ARM64 |
+| <img src="docs/icons/appimage.svg" width="20" height="20" alt="AppImage" title="AppImage"> <img src="docs/icons/linux.svg" width="20" height="20" alt="Linux" title="Linux"> **AppImage**<br>`ar4ycommander-0.3.8-x86_64.AppImage`<br>`ar4ycommander-0.3.8-aarch64.AppImage` | Distributions with FUSE or `--appimage-extract-and-run` | x86-64, ARM64 |
 | <img src="docs/icons/linux.svg" width="20" height="20" alt="Linux" title="Linux"> **Linux binary**<br>`ar4ycommander-linux-x86_64` and `.tar.gz`<br>`ar4ycommander-linux-aarch64` and `.tar.gz` | Standalone executable and archive | x86-64, ARM64 |
 | <img src="docs/icons/debian.svg" width="20" height="20" alt="Debian" title="Debian"> <img src="docs/icons/linux.svg" width="20" height="20" alt="Linux" title="Linux"> **Portable binary · Debian 12 ABI**<br>`ar4ycommander-debian12-x86_64.tar.gz`<br>`ar4ycommander-debian12-aarch64.tar.gz` | Systems with Debian 12 libraries | x86-64, ARM64 |
-| <img src="docs/icons/linux.svg" width="20" height="20" alt="Linux" title="Linux"> **Source archive**<br>`ar4ycommander-0.3.7-source.tar.gz` | Build from source | Any |
+| <img src="docs/icons/linux.svg" width="20" height="20" alt="Linux" title="Linux"> **Source archive**<br>`ar4ycommander-0.3.8-source.tar.gz` | Build from source | Any |
 
 ### ⚡ Install script
 
@@ -130,7 +131,7 @@ and selects the correct asset automatically.
 To preview the selected asset without installing:
 
 ```sh
-sh install.sh --version v0.3.7 --print-plan
+sh install.sh --version v0.3.8 --print-plan
 ```
 
 Useful options:
@@ -143,8 +144,8 @@ Useful options:
 ### AppImage
 
 ```sh
-sh install.sh --appimage --version v0.3.7
-./ar4ycommander-0.3.7-$(uname -m).AppImage
+sh install.sh --appimage --version v0.3.8
+./ar4ycommander-0.3.8-$(uname -m).AppImage
 ```
 
 The image is built on Debian 12 and uses system GTK 4, libsecret, and X11 libraries.
@@ -156,16 +157,16 @@ append `--appimage-extract-and-run`.
 For Ubuntu 24.04 and Linux Mint 22.x:
 
 ```sh
-sudo apt install ./ar4ycommander_0.3.7_amd64.deb
+sudo apt install ./ar4ycommander_0.3.8_amd64.deb
 ```
 
 For Debian 12, Ubuntu 22.04, Linux Mint 21.x, or LMDE 6, use
-`ar4ycommander_0.3.7_debian12_amd64.deb`. ARM64 variants use `_arm64.deb`.
+`ar4ycommander_0.3.8_debian12_amd64.deb`. ARM64 variants use `_arm64.deb`.
 
 ### Arch Linux
 
 ```sh
-sudo pacman -U ./ar4ycommander-0.3.7-1-x86_64.pkg.tar.zst
+sudo pacman -U ./ar4ycommander-0.3.8-1-x86_64.pkg.tar.zst
 ```
 
 The release package is available for x86-64. On Arch ARM, use Flatpak or build from
@@ -199,7 +200,7 @@ Install distribution dependencies:
 Build and run:
 
 ```sh
-git clone --branch v0.3.7 --single-branch https://github.com/ar4y-dru/Ar4yCommand.git
+git clone --branch v0.3.8 --single-branch https://github.com/ar4y-dru/Ar4yCommand.git
 cd Ar4yCommand
 make build
 ./target/release/ar4ycommander
@@ -256,7 +257,7 @@ hands it to the system installer. The update log is written to
 - Network passwords can be stored in the built-in KDBX4 database or Secret Service;
   the KeePass master password is kept in memory only and is never written to
   `settings.ini`, backups, or logs.
-- WDX plugins run with the user's privileges. Signatures and checksums confirm
+- Plugins run with the user's privileges. Signatures and checksums confirm
   integrity and origin, not the safety of plugin code.
 - CI runs formatting, Clippy, unit and GUI tests, package installation checks, X11
   and Wayland smoke tests, checksum verification, and live package selection checks.
@@ -265,7 +266,7 @@ Verify a downloaded release:
 
 ```sh
 sha256sum -c SHA256SUMS
-gh attestation verify ar4ycommander_0.3.7_amd64.deb --repo ar4y-dru/Ar4yCommand
+gh attestation verify ar4ycommander_0.3.8_amd64.deb --repo ar4y-dru/Ar4yCommand
 ```
 
 ## Documentation and limitations
@@ -277,8 +278,10 @@ gh attestation verify ar4ycommander_0.3.7_amd64.deb --repo ar4y-dru/Ar4yCommand
 
 Current limitations:
 
-- WCX, WLX, and WFX plugin ABIs are not implemented yet; search WDX plugins are
-  supported.
+- The plugin manager recognizes and installs WDX, WCX, WLX, and WFX plugins.
+  WDX provides property search, while WCX provides archive listing and
+  extraction. WLX and WFX have isolated ABI workers, but an embedded GTK4 WLX
+  viewer and a complete WFX virtual-filesystem UI are not implemented yet.
 - Hardware KeePass keys and tokens are not supported.
 - Live SMB/Synology verification through GVfs is opt-in and is not part of CI.
 - Trash deletion never falls back to permanent deletion when the system trash is

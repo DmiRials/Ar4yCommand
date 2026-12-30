@@ -1,10 +1,5 @@
+use super::super::clear_box;
 use super::*;
-
-pub(super) fn clear(box_: &gtk::Box) {
-    while let Some(child) = box_.first_child() {
-        box_.remove(&child);
-    }
-}
 
 pub(super) fn paths_menu(
     menu: &gtk::MenuButton,
@@ -71,7 +66,7 @@ pub(super) fn update_drives(state: &Rc<Commander>) {
             parent.prepend(bar);
         }
         bar.set_visible(drives && (dual || i == 0));
-        clear(bar);
+        clear_box(bar);
         if !drives || (!dual && i != 0) {
             continue;
         }
