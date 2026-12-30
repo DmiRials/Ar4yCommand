@@ -624,6 +624,44 @@ fn transfer(
     Ok(total)
 }
 
+/// Match each regular member separately, with one shared decompression budget.
+pub(crate) fn matches_content(
+    path: &Path,
+    mut remaining: u64,
+    cancelled: &dyn Fn() -> bool,
+    matches: impl Fn(&[u8]) -> bool,
+) -> io::Result<bool> {
+    let api = Library::open()?;
+    let mut reader = Reader::open(&api, regular(path)?)?;
+    let mut data = Vec::new();
+    let mut count = 0;
+    let mut found = false;
+    loop {
+        interrupt(cancelled)?;
+        let Some(header) = reader.next_header()? else {
+            break;
+        };
+        count += 1;
+        if count > MAX_ENTRIES {
+            return Err(invalid(crate::tr!("В архиве слишком много объектов.")));
+        }
+        if Kind::from(header.kind) != Kind::Regular {
+            continue;
+        }
+        data.clear();
+        remaining -= transfer(
+            &mut reader,
+            &mut data,
+            header.size,
+            remaining,
+            cancelled,
+            |_| (),
+        )?;
+        found = found || matches(&data);
+    }
+    Ok(found)
+}
+
 fn verify_gzip(path: &Path, identity: FileIdentity, cancel: &dyn Fn() -> bool) -> io::Result<()> {
     let file = regular(path)?;
     same_file(&file, identity)?;

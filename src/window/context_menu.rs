@@ -355,7 +355,7 @@ fn show(state: &Rc<Commander>, row: Option<u32>, anchor: gdk::Rectangle, single:
             });
         }
     }
-    if !single && entry.is_some() && state.actions[2].is_sensitive() {
+    if !single && entry.is_some() && state.action_enabled(Action::Copy) {
         menu.with_state(
             &manage,
             crate::tr!("Копировать в соседнюю панель…"),
@@ -408,7 +408,7 @@ fn show(state: &Rc<Commander>, row: Option<u32>, anchor: gdk::Rectangle, single:
                 );
             }
             if count > 0 {
-                if state.actions[3].is_sensitive() {
+                if state.action_enabled(Action::Move) {
                     menu.with_state(
                         &tools,
                         crate::tr!("Переместить в соседнюю панель…"),

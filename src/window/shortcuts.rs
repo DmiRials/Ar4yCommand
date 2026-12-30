@@ -33,6 +33,18 @@ pub(super) const COMMANDS: [(&str, &str, Binding, Option<Action>); 7] = [
     ("search", "Поиск файлов", (K::F7, M::ALT_MASK), None),
 ];
 
+pub(super) fn index(action: Option<Action>) -> usize {
+    COMMANDS
+        .iter()
+        .position(|row| row.3 == action)
+        .expect("missing command binding")
+}
+
+pub(super) fn label(state: &Commander, action: Action) -> String {
+    let (key, mods) = state.bindings.borrow()[index(Some(action))];
+    gtk::accelerator_get_label(key, mods).to_string()
+}
+
 fn normalized((key, modifiers): Binding) -> Binding {
     (key.to_lower(), modifiers)
 }
@@ -123,7 +135,8 @@ pub(super) fn activate(state: &Rc<Commander>, binding: Binding) -> bool {
 pub(super) fn refresh(state: &Commander) {
     let bindings = load(&state.preferences.settings);
     state.bindings.replace(bindings);
-    for (index, button) in state.actions.iter().enumerate() {
+    for (action, button) in &state.actions {
+        let index = index(Some(*action));
         let (key, modifiers) = bindings[index];
         let label = gtk::accelerator_get_label(key, modifiers);
         let caption = crate::tr!(COMMANDS[index].1);
@@ -143,7 +156,7 @@ pub(super) fn refresh(state: &Commander) {
         .upgrade()
         .and_then(|window| window.application())
     {
-        let (key, modifiers) = bindings[COMMANDS.len() - 1];
+        let (key, modifiers) = bindings[index(None)];
         let accelerator = gtk::accelerator_name(key, modifiers);
         app.set_accels_for_action("win.search-files", &[accelerator.as_str()]);
     }
@@ -276,6 +289,13 @@ fn show_conflict(label: &gtk::Label, bindings: &[Binding]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_targets_are_unique() {
+        for (i, row) in COMMANDS.iter().enumerate() {
+            assert_eq!(index(row.3), i);
+        }
+    }
 
     #[test]
     fn default_shortcuts_are_unique_and_reserved_keys_are_rejected() {

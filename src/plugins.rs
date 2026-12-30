@@ -323,6 +323,10 @@ pub fn update_status(installed: Option<&InstalledPlugin>, catalog: &Plugin) -> U
 }
 
 fn compare_versions(left: &str, right: &str) -> std::cmp::Ordering {
+    let parse = |s: &str| semver::Version::parse(s.trim_start_matches(['v', 'V']));
+    if let (Ok(a), Ok(b)) = (parse(left), parse(right)) {
+        return a.cmp_precedence(&b);
+    }
     fn parts(value: &str) -> Vec<u64> {
         value
             .trim_start_matches(['v', 'V'])
@@ -2118,6 +2122,15 @@ mod tests {
                 "https://three.example/catalog.json"
             ]
         );
+    }
+
+    #[test]
+    fn plugin_version_precedence() {
+        assert!(compare_versions("1.0.0-rc.2", "1.0.0-rc.10").is_lt());
+        assert!(compare_versions("v1.0.0-rc.1", "1.0.0").is_lt());
+        assert!(compare_versions("1.0.0", "1.0.0-rc.1").is_gt());
+        assert!(compare_versions("1.0.0+a", "1.0.0+b").is_eq());
+        assert!(compare_versions("v1.2", "1.2.0").is_eq());
     }
 
     #[test]
