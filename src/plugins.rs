@@ -16,6 +16,7 @@ use crate::files::FileIdentity;
 
 const MAX_CATALOG_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_PACKAGE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_PLUGIN_EXPANDED_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_SCAN_FILES: usize = 4096;
 const MAX_PLUGIN_DEPTH: usize = 8;
 const WDX_EXTENSIONS: [&str; 3] = ["wdx", "so", "lua"];
@@ -934,12 +935,13 @@ fn install_package_with(
     let final_dir = root.join(&plugin.id);
     let staged_root = if plugin.is_archive() {
         let extracted = work.join("extracted");
-        crate::archive::extract(
+        crate::archive::extract_limited(
             package,
             FileIdentity::from_path(package).map_err(|error| {
                 crate::trf!("Не удалось проверить архив: {error}", error = error)
             })?,
             &extracted,
+            MAX_PLUGIN_EXPANDED_BYTES,
         )
         .map_err(|error| {
             crate::trf!(
