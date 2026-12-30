@@ -56,17 +56,14 @@ impl Command {
         self
     }
 
-    fn primary_index(action: Action) -> usize {
-        shortcuts::COMMANDS
-            .iter()
-            .position(|(_, _, _, candidate)| *candidate == Some(action))
-            .expect("primary command must have a shortcut")
-    }
-
     fn shortcut(&self, state: &Commander) -> Option<shortcuts::Binding> {
         match self.target {
-            Target::Primary(action) => Some(state.bindings.borrow()[Self::primary_index(action)]),
-            Target::Menu if self.id == "search-files" => state.bindings.borrow().last().copied(),
+            Target::Primary(action) => {
+                Some(state.bindings.borrow()[shortcuts::index(Some(action))])
+            }
+            Target::Menu if self.id == "search-files" => {
+                Some(state.bindings.borrow()[shortcuts::index(None)])
+            }
             _ => self.fixed_key,
         }
     }
@@ -78,7 +75,7 @@ impl Command {
                 .upgrade()
                 .and_then(|window| window.lookup_action(self.id))
                 .is_some_and(|action| action.is_enabled()),
-            Target::Primary(action) => state.actions[Self::primary_index(action)].is_sensitive(),
+            Target::Primary(action) => state.action_enabled(action),
             Target::Refresh => state.refresh.is_sensitive(),
             Target::Hidden => state.hidden.is_sensitive(),
             Target::History => true,

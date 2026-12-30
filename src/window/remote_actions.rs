@@ -159,7 +159,7 @@ pub(super) fn start(state: &Rc<Commander>, i: usize, current: &Location, action:
             if !peer.loading.get() && can_move(Some(current), target.as_ref()) {
                 confirm(state, i, Request::Move(target.unwrap()));
             } else {
-                state.set_status(crate::tr!("Для перемещения откройте другую папку того же сетевого ресурса. Между ресурсами используйте F5."));
+                state.set_status(&crate::tr!("Для перемещения откройте другую папку того же сетевого ресурса. Между ресурсами используйте F5.").replace("F5",&shortcuts::label(state,Action::Copy)));
             }
         }
         Action::Trash => confirm(state, i, Request::Trash),

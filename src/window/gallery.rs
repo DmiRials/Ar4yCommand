@@ -320,12 +320,6 @@ fn present(
     overlay.add_overlay(&previous);
     overlay.add_overlay(&next);
     viewer.append(&overlay);
-    let navigation_hint = gtk::Label::builder()
-        .label(crate::tr!("←  →  переключают изображения"))
-        .build();
-    navigation_hint.add_css_class("dim-label");
-    navigation_hint.add_css_class("gallery-hint");
-    viewer.append(&navigation_hint);
     body.append(&viewer);
     body.append(&gtk::Separator::new(gtk::Orientation::Vertical));
 

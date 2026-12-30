@@ -23,9 +23,13 @@ pub(super) fn open(state: &Rc<Commander>, i: usize, path: PathBuf, identity: Fil
         state.set_loading(i, false);
         match result {
             Ok(Ok(index)) => {
-                state.set_status(crate::tr!(
-                    "Архив только для чтения. F3 — просмотр, F5 — извлечение."
-                ));
+                state.set_status(
+                    &crate::tr!("Архив только для чтения. F3 — просмотр, F5 — извлечение.")
+                        .split("F3")
+                        .map(|part| part.replace("F5", &shortcuts::label(&state, Action::Copy)))
+                        .collect::<Vec<_>>()
+                        .join(&shortcuts::label(&state, Action::View)),
+                );
                 state.navigate(i, Location::Archive(index, PathBuf::new()));
             }
             Ok(Err(error)) => state.show_error(
