@@ -380,6 +380,10 @@ impl Commander {
 
     fn key(self: &Rc<Self>, key: gdk::Key, modifiers: gdk::ModifierType) -> glib::Propagation {
         use gdk::{Key as K, ModifierType as M};
+        // Capture runs before VTE. Let the shell handle Tab, Ctrl+R and function keys.
+        if self.terminal.has_focus() {
+            return glib::Propagation::Proceed;
+        }
         let relevant = modifiers
             & (M::CONTROL_MASK | M::SHIFT_MASK | M::ALT_MASK | M::SUPER_MASK | M::META_MASK);
         let i = self.active.get();
