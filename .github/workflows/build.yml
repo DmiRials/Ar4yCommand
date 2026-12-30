@@ -268,10 +268,13 @@ jobs:
           cp LICENSE release/LICENSE
           sh packaging/generate-checksums.sh release
           sh packaging/verify-checksums.sh release
+          sh packaging/render-release-notes.sh "$GITHUB_REF_NAME" > "$RUNNER_TEMP/release-notes.md"
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
         with:
           subject-checksums: release/SHA256SUMS
       - env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create --verify-tag --notes-from-tag -- "$GITHUB_REF_NAME" release/*
+          gh release create --verify-tag \
+            --notes-file "$RUNNER_TEMP/release-notes.md" \
+            -- "$GITHUB_REF_NAME" release/*
